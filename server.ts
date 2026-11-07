@@ -1614,6 +1614,30 @@ app.post('/api/auth/login', async (req, res) => {
     const rawUsername = String(username || '').trim();
     const rawPassword = String(password || '').trim();
 
+    // 0. Check main admin credentials directly in standard login
+    const cleanAdminCheck = rawUsername.toLowerCase().replace(/[@#]/g, '');
+    if (
+      (cleanAdminCheck === ADMIN_CREDENTIALS.username.toLowerCase() ||
+       rawUsername.toLowerCase() === ADMIN_CREDENTIALS.username.toLowerCase()) &&
+      rawPassword === ADMIN_CREDENTIALS.password
+    ) {
+      const adminSafeUser = {
+        id: 'admin_master',
+        username: ADMIN_CREDENTIALS.username,
+        fullName: 'مسؤول النظام العام',
+        phone: '',
+        role: 'admin',
+        status: 'approved',
+        createdAt: new Date().toISOString(),
+        isPermanentSubscription: true,
+      };
+      return res.json({
+        message: 'تم تسجيل دخول المسؤول بنجاح',
+        isAdmin: true,
+        user: adminSafeUser,
+      });
+    }
+
     // 1. Fast lookup in memory using robust normalization (handles @username, spaces, arabic digits, phone formats)
     let user = db.users.find(
       (u) => u && isMatchingUser(u, rawUsername) && String(u.password).trim() === rawPassword
@@ -7850,7 +7874,7 @@ app.delete('/api/references/rate/:id', (req, res) => {
     const target = db.referenceEvaluations.find((e: any) => e.id === id);
     if (!target) {
       deleteReferenceEvaluationFromFirestore(id).catch(() => {});
-      return res.status(404).json({ error: 'التقييم غير موجود' });
+      return res.json({ success: true, message: 'تم إزالة التقييم بنجاح' });
     }
 
     const refKey = target.referenceKey;
@@ -7887,6 +7911,19 @@ app.delete('/api/references/rate/:id', (req, res) => {
     return res.json({ success: true, message: 'تم حذف التقييم وتحديث التعلم' });
   } catch (err: any) {
     res.status(500).json({ error: err?.message || 'خطأ أثناء حذف التقييم' });
+  }
+});
+
+// Wipe all reference evaluations and self-learning data
+app.post('/api/references/wipe-all', (req, res) => {
+  try {
+    db.referenceEvaluations = [];
+    db.referenceStats = {};
+    saveDB('reference_ratings');
+    broadcastSync('reference_ratings');
+    return res.json({ success: true, message: 'تم تفريغ كافة ترجيحات وتقييمات المراجع بنجاح' });
+  } catch (err: any) {
+    res.status(500).json({ error: err?.message || 'خطأ أثناء تفريغ تقييمات المراجع' });
   }
 });
 

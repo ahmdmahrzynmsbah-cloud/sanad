@@ -354,34 +354,20 @@ export const Header: React.FC<HeaderProps> = ({
           {/* Right Controls (دخول المسؤول + بيانات المستخدم) */}
           <div className="flex items-center justify-end gap-2 z-10 shrink-0">
             <div className="hidden md:flex items-center gap-2">
-              {currentAdmin ? (
-              <button
-                id="header-nav-admin-portal-btn"
-                onClick={() => handleNav('admin-portal')}
-                className={`px-3 py-1.5 rounded-xl text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer whitespace-nowrap shrink-0 ${
-                  activeView === 'admin-portal'
-                    ? 'bg-emerald-600 text-white shadow-xs'
-                    : 'bg-white/10 text-emerald-200 hover:bg-white/15 border border-emerald-500/30'
-                }`}
-              >
-                <Shield className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-                <span>لوحة التحكم</span>
-              </button>
-            ) : (
-              <button
-                id="header-nav-admin-login-btn"
-                onClick={() => handleNav('admin-login')}
-                className={`px-3 py-1.5 rounded-xl text-xs font-semibold flex items-center gap-1.5 transition-all cursor-pointer whitespace-nowrap shrink-0 ${
-                  activeView === 'admin-login'
-                    ? 'bg-white/15 text-white border border-white/20'
-                    : 'text-slate-300 hover:text-white hover:bg-white/5 border border-transparent'
-                }`}
-                title="بوابة دخول المسؤول"
-              >
-                <Lock className="w-3.5 h-3.5 text-slate-300 shrink-0" />
-                <span>المسؤول</span>
-              </button>
-            )}
+              {currentAdmin && (
+                <button
+                  id="header-nav-admin-portal-btn"
+                  onClick={() => handleNav('admin-portal')}
+                  className={`px-3 py-1.5 rounded-xl text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer whitespace-nowrap shrink-0 ${
+                    activeView === 'admin-portal'
+                      ? 'bg-emerald-600 text-white shadow-xs'
+                      : 'bg-white/10 text-emerald-200 hover:bg-white/15 border border-emerald-500/30'
+                  }`}
+                >
+                  <Shield className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                  <span>لوحة التحكم</span>
+                </button>
+              )}
 
             {/* Current user badge */}
             {currentUser && (
@@ -692,7 +678,7 @@ export const Header: React.FC<HeaderProps> = ({
               <ChevronLeft className="w-4 h-4 text-slate-400" />
             </button>
 
-            {currentAdmin ? (
+            {currentAdmin && (
               <button
                 onClick={() => handleNav('admin-portal')}
                 className={`w-full p-3 rounded-xl text-xs font-bold flex items-center justify-between transition-all text-right cursor-pointer ${
@@ -706,21 +692,6 @@ export const Header: React.FC<HeaderProps> = ({
                   <span>لوحة تحكم المسؤول المعتمد</span>
                 </span>
                 <ChevronLeft className="w-4 h-4 text-emerald-400" />
-              </button>
-            ) : (
-              <button
-                onClick={() => handleNav('admin-login')}
-                className={`w-full p-3 rounded-xl text-xs font-bold flex items-center justify-between transition-all text-right cursor-pointer ${
-                  activeView === 'admin-login'
-                    ? 'bg-emerald-600 text-white'
-                    : 'bg-white/5 hover:bg-white/10 text-slate-300 border border-white/10'
-                }`}
-              >
-                <span className="flex items-center gap-2.5">
-                  <Lock className="w-4 h-4 text-slate-300" />
-                  <span>دخول المسؤول المعتمد</span>
-                </span>
-                <ChevronLeft className="w-4 h-4 text-slate-400" />
               </button>
             )}
 

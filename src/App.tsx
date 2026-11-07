@@ -38,8 +38,8 @@ const ModuleLoadingFallback: React.FC<{ label?: string }> = ({ label = 'جاري
   </div>
 );
 
-// System Data Clean Version - Synchronously flushes stale cached users/laws/supervisors in user browsers
-const SYSTEM_WIPE_VERSION = 'v6_zero_laws_clean_2026';
+// System Data Clean Version - Synchronously flushes stale cached users/laws/supervisors/evaluations in user browsers
+const SYSTEM_WIPE_VERSION = 'v7_zero_evaluations_clean_2026';
 if (typeof window !== 'undefined') {
   try {
     const currentVer = localStorage.getItem('sanad_wipe_version');
@@ -58,6 +58,8 @@ if (typeof window !== 'undefined') {
         'sanad_mock_users',
         'pal_laws_count',
         'pal_custom_laws',
+        'sanad_user_reference_evaluations',
+        'sanad_reference_stats_cache',
       ];
       keysToPurge.forEach((k) => localStorage.removeItem(k));
       localStorage.setItem('sanad_wipe_version', SYSTEM_WIPE_VERSION);
@@ -411,8 +413,12 @@ export default function App() {
     localStorage.setItem('pal_tax_user', JSON.stringify(user));
     
     if (user.status === 'approved') {
-      if (user.role === 'supervisor') {
-        const adminData = { username: user.username, role: 'supervisor', fullName: user.fullName };
+      if (user.role === 'admin' || user.role === 'supervisor') {
+        const adminData = {
+          username: user.username,
+          role: user.role,
+          fullName: user.fullName || (user.role === 'admin' ? 'مسؤول النظام العام' : 'مشرف إداري'),
+        };
         setCurrentAdmin(adminData);
         localStorage.setItem('pal_tax_admin', JSON.stringify(adminData));
         setActiveView('admin-portal');
@@ -653,10 +659,13 @@ export default function App() {
                   هذه الصفحة مخصصة فقط لمسؤول النظام المعتمد.
                 </p>
                 <button
-                  onClick={() => setActiveView('admin-login')}
-                  className="px-4 py-2 bg-[#12281e] text-white text-xs font-bold rounded-lg"
+                  onClick={() => {
+                    setAuthInitialMode('login');
+                    setActiveView('auth');
+                  }}
+                  className="px-4 py-2 bg-[#12281e] text-white text-xs font-bold rounded-lg cursor-pointer"
                 >
-                  الانتقال إلى تسجيل دخول المسؤول
+                  الانتقال إلى تسجيل الدخول
                 </button>
               </div>
             )}

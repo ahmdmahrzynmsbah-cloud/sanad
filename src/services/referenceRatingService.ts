@@ -4,92 +4,35 @@ import { notifySync } from '../utils/sync';
 const LOCAL_STORAGE_STATS_KEY = 'sanad_reference_stats_cache';
 const LOCAL_STORAGE_EVALS_KEY = 'sanad_user_reference_evaluations';
 
-export const PERSISTENT_REFERENCE_EVALUATIONS_SEED: ReferenceEvaluation[] = [
-  {
-    id: "eval-1790985489476-jn7fk",
-    referenceKey: "4_اإلدارة_العامة_للضرائب_غير_المباشرة_تعليمات__sec_التعليمات_و_النماذج_الخاصة_بالقرار_بقانون_بشأن_ضري_p53_hrhq9i9",
-    query: "تعليمات فتح ملف جديد في ضريبة القيمة المضافة",
-    normalizedQuery: "تعليمات فتح ملف جديد في ضريبة القيمة المضافة",
-    lawId: "law-1789470159645-t8z0",
-    lawTitle: "4 اإلدارة العامة للضرائب غير المباشرة تعليمات الفصل الخامس وزارة المالية قطاع االيرادات اإلدارة العامة للضرائب غير المباشرة",
-    sectionHeader: "التعليمات و النماذج الخاصة بالقرار بقانون بشأن ضريبة القيمة المضافة   2024   لسنة   26   ر... (جزء 53)",
-    sourceFileName: "23072025.pdf",
-    originalText: "(إن وجد) - نموذج التصريح عن فروع (ان وجدت) -   كتاب صادر عن المؤسسة او الهيئة التي يتبع لها طالب التسجيل - كتاب التفويض للممثل القانوني مرفقات أخـــــرى تحددها الدائرة دولة فلسطين وزارة المالية قطاع االيرادات اإلدارة العامة للضرائب غير المباشرة :   معلومات المؤسسة أو الهيئة :   المفوض/ين بالتوقيع : عنوان المؤسسة او الهيئة /   لدى دائرة الضرائب غير المباشرة مكتب :   اسم المؤسسة او الهيئة : الجهة التي تتبع لها State of Palestine Ministry of Finance Revenue Sector General Directorate of Indirect Tax أقر وأنا بكامل اإلرادة المعتبرة قانونا واتعهد بإبالغ الدائرة   أن جميع التفاصيل الواردة أعاله صحيحة و مطابقة للبيانات المرفقة وأتحمل كامل المسؤولية القانونية عنها يوم من تاريخ التغيير   30   الضريبية عن اي تغيرات تتم على البيانات المصرح عنها أعاله خالل تسجيل األنشطة الخاضعة للضريبة التابعة لي كمشتغل مرخص وفقا ً ألحكام القانون   - 2 - 1 : . . اسم مقدم الطلب اسم مستلم الطلب توقيع مقدم الطلب توقيع مستلم الطلب تاريخ استالم الطلب تاريخ تقديم الطلب   صفته .   يوم من تاريخ استالمه   15   يتم النظر بهذا الطلب خالل :   المرفقات المطلوبة :   االسم :   االسم :   االسم :   رقم الهاتف :   رقم الهاتف :   رقم الهاتف :   البريد االلكتروني :   البريد االلكتروني :   البريد االلكتروني :   نوع النشاط الرئيسي :   رقم الهاتف :   المحافظة :   طبيعة العقار (ملك / ايجار) :   تاريخ بداية االيجار :   بالقرب من :   البطاقة الشخصية للمؤجر :   اسم المؤجر :  ً   قيمة االيجار سنويا :   البريد اإللكتروني :   تاريخ بدء النشاط :   الشارع :   البناية   :   البلد :   الحي :   محددات االلتزام الضريبي :   إسم النشاط   :   إسم النشاط :   إسم النشاط   :   إسم النشاط :   هل تمارس نشاط خاضع لضريبة القيمة المضافة نعم ال :   وجود نشاط خاضع لضريبة الدخل :   نظام المحاسبة المستخدم   يوجد يدوي   ال يوجد محوسب :   إسم النظام طلب تسجيل ملف ضريبي معفي ( المؤسسات الحكومية والهيئات المحلية والهيئات الدينية)",
-    rating: 5,
-    isMostAccurate: true,
-    feedbackTag: "الأدق نصاً",
-    notes: "",
-    userId: "user-1790985304082",
-    username: "احمد هانيا",
-    timestamp: "2026-10-02T23:58:09.476Z",
-  },
-];
+export const PERSISTENT_REFERENCE_EVALUATIONS_SEED: ReferenceEvaluation[] = [];
+export const PERSISTENT_REFERENCE_STATS_SEED: Record<string, ReferenceStats> = {};
 
-export const PERSISTENT_REFERENCE_STATS_SEED: Record<string, ReferenceStats> = {
-  "4_اإلدارة_العامة_للضرائب_غير_المباشرة_تعليمات__sec_التعليمات_و_النماذج_الخاصة_بالقرار_بقانون_بشأن_ضري_p53_hrhq9i9": {
-    referenceKey: "4_اإلدارة_العامة_للضرائب_غير_المباشرة_تعليمات__sec_التعليمات_و_النماذج_الخاصة_بالقرار_بقانون_بشأن_ضري_p53_hrhq9i9",
-    lawTitle: "4 اإلدارة العامة للضرائب غير المباشرة تعليمات الفصل الخامس وزارة المالية قطاع االيرادات اإلدارة العامة للضرائب غير المباشرة",
-    sectionHeader: "التعليمات و النماذج الخاصة بالقرار بقانون بشأن ضريبة القيمة المضافة   2024   لسنة   26   ر... (جزء 53)",
-    totalRatings: 1,
-    averageRating: 5,
-    ratingsSum: 5,
-    mostAccurateVotes: 1,
-    associatedQueries: [
-      "تعليمات فتح ملف جديد في ضريبة القيمة المضافة",
-    ],
-    lastRatedAt: "2026-10-02T23:58:09.476Z",
-  },
-};
+let inMemoryStats: Record<string, ReferenceStats> = {};
+let inMemoryEvaluations: ReferenceEvaluation[] = [];
 
-let inMemoryStats: Record<string, ReferenceStats> = { ...PERSISTENT_REFERENCE_STATS_SEED };
-let inMemoryEvaluations: ReferenceEvaluation[] = [...PERSISTENT_REFERENCE_EVALUATIONS_SEED];
-
-// Initialize from localStorage and migrate legacy colliding keys
+// Automatic Cache Buster & Purge for fresh clean start
+const REFERENCE_CACHE_PURGE_KEY = 'sanad_ref_clean_zero_v4_2026';
 try {
-  const cachedStats = localStorage.getItem(LOCAL_STORAGE_STATS_KEY);
-  if (cachedStats) {
-    const parsed = JSON.parse(cachedStats);
-    if (parsed && typeof parsed === 'object') {
-      inMemoryStats = { ...inMemoryStats, ...parsed };
-    }
-  }
-  const cachedEvals = localStorage.getItem(LOCAL_STORAGE_EVALS_KEY);
-  if (cachedEvals) {
-    const parsed = JSON.parse(cachedEvals);
-    if (Array.isArray(parsed) && parsed.length > 0) {
-      const map = new Map<string, ReferenceEvaluation>();
-      inMemoryEvaluations.forEach((e) => map.set(e.id, e));
-      parsed.forEach((e: ReferenceEvaluation) => map.set(e.id, e));
-      inMemoryEvaluations = Array.from(map.values());
-    }
-  }
-
-  const LEGACY_BROAD_KEY = '4_اإلدارة_العامة_للضرائب_غير_المباشرة_تعليمات_الفص__sec_التعليمات_و_النماذج_الخاصة_بالقرار_بقانو';
-  const MIGRATED_KEY = '4_اإلدارة_العامة_للضرائب_غير_المباشرة_تعليمات__sec_التعليمات_و_النماذج_الخاصة_بالقرار_بقانون_بشأن_ضري_p53_hrhq9i9';
-
-  if (inMemoryStats[LEGACY_BROAD_KEY]) {
-    inMemoryStats[MIGRATED_KEY] = {
-      ...inMemoryStats[LEGACY_BROAD_KEY],
-      referenceKey: MIGRATED_KEY,
-    };
-    delete inMemoryStats[LEGACY_BROAD_KEY];
-    try {
-      localStorage.setItem(LOCAL_STORAGE_STATS_KEY, JSON.stringify(inMemoryStats));
-    } catch {}
-  }
-
-  if (Array.isArray(inMemoryEvaluations)) {
-    let changed = false;
-    inMemoryEvaluations.forEach((e) => {
-      if (e.referenceKey === LEGACY_BROAD_KEY) {
-        e.referenceKey = MIGRATED_KEY;
-        changed = true;
+  if (typeof window !== 'undefined') {
+    if (!localStorage.getItem(REFERENCE_CACHE_PURGE_KEY)) {
+      localStorage.removeItem(LOCAL_STORAGE_STATS_KEY);
+      localStorage.removeItem(LOCAL_STORAGE_EVALS_KEY);
+      localStorage.setItem(REFERENCE_CACHE_PURGE_KEY, 'true');
+    } else {
+      const cachedStats = localStorage.getItem(LOCAL_STORAGE_STATS_KEY);
+      if (cachedStats) {
+        const parsed = JSON.parse(cachedStats);
+        if (parsed && typeof parsed === 'object') {
+          inMemoryStats = parsed;
+        }
       }
-    });
-    if (changed) {
-      try {
-        localStorage.setItem(LOCAL_STORAGE_EVALS_KEY, JSON.stringify(inMemoryEvaluations));
-      } catch {}
+      const cachedEvals = localStorage.getItem(LOCAL_STORAGE_EVALS_KEY);
+      if (cachedEvals) {
+        const parsed = JSON.parse(cachedEvals);
+        if (Array.isArray(parsed)) {
+          inMemoryEvaluations = parsed;
+        }
+      }
     }
   }
 } catch {}
@@ -156,51 +99,128 @@ export async function fetchReferenceRatings(): Promise<{
   evaluations: ReferenceEvaluation[];
   stats: Record<string, ReferenceStats>;
 }> {
-  // 1. Try server endpoint
+  // 1. Try server endpoint (authoritative)
   try {
     const res = await fetch('/api/references/ratings');
     if (res.ok) {
       const data = await res.json();
-      if (data.stats && Object.keys(data.stats).length > 0) {
-        inMemoryStats = { ...inMemoryStats, ...data.stats };
-      }
-      if (Array.isArray(data.evaluations) && data.evaluations.length > 0) {
-        const map = new Map<string, ReferenceEvaluation>();
-        inMemoryEvaluations.forEach((e) => map.set(e.id, e));
-        data.evaluations.forEach((e: ReferenceEvaluation) => map.set(e.id, e));
-        inMemoryEvaluations = Array.from(map.values());
-      }
+      inMemoryStats = data.stats && typeof data.stats === 'object' ? data.stats : {};
+      inMemoryEvaluations = Array.isArray(data.evaluations) ? data.evaluations : [];
+      try {
+        localStorage.setItem(LOCAL_STORAGE_STATS_KEY, JSON.stringify(inMemoryStats));
+        localStorage.setItem(LOCAL_STORAGE_EVALS_KEY, JSON.stringify(inMemoryEvaluations));
+      } catch {}
+      return {
+        evaluations: inMemoryEvaluations,
+        stats: inMemoryStats,
+      };
     }
   } catch (err) {
     console.warn('[ReferenceRating] Network error fetching ratings from server:', err);
   }
 
-  // 2. Direct Cloud Firestore sync (crucial for production sanadtax.com cross-device sync)
+  // 2. Direct Cloud Firestore sync if server is unreachable
   try {
     const { directFetchReferenceRatingsFromFirestore } = await import('./clientFirestore');
     const cloudData = await directFetchReferenceRatingsFromFirestore();
     if (cloudData) {
-      if (cloudData.stats && Object.keys(cloudData.stats).length > 0) {
-        inMemoryStats = { ...inMemoryStats, ...cloudData.stats };
-      }
-      if (Array.isArray(cloudData.evaluations) && cloudData.evaluations.length > 0) {
-        const map = new Map<string, ReferenceEvaluation>();
-        inMemoryEvaluations.forEach((e) => map.set(e.id, e));
-        cloudData.evaluations.forEach((e) => map.set(e.id, e));
-        inMemoryEvaluations = Array.from(map.values());
-      }
+      inMemoryStats = cloudData.stats && typeof cloudData.stats === 'object' ? cloudData.stats : {};
+      inMemoryEvaluations = Array.isArray(cloudData.evaluations) ? cloudData.evaluations : [];
+      try {
+        localStorage.setItem(LOCAL_STORAGE_STATS_KEY, JSON.stringify(inMemoryStats));
+        localStorage.setItem(LOCAL_STORAGE_EVALS_KEY, JSON.stringify(inMemoryEvaluations));
+      } catch {}
+      return {
+        evaluations: inMemoryEvaluations,
+        stats: inMemoryStats,
+      };
     }
-  } catch {}
-
-  try {
-    localStorage.setItem(LOCAL_STORAGE_STATS_KEY, JSON.stringify(inMemoryStats));
-    localStorage.setItem(LOCAL_STORAGE_EVALS_KEY, JSON.stringify(inMemoryEvaluations));
   } catch {}
 
   return {
     evaluations: inMemoryEvaluations,
     stats: inMemoryStats,
   };
+}
+
+/**
+ * Delete a specific reference evaluation from memory, localStorage, server, and Cloud Firestore
+ */
+export async function deleteReferenceEvaluation(id: string): Promise<boolean> {
+  inMemoryEvaluations = inMemoryEvaluations.filter((e) => e.id !== id);
+
+  // Recompute stats
+  const newStats: Record<string, ReferenceStats> = {};
+  inMemoryEvaluations.forEach((ev) => {
+    const key = ev.referenceKey;
+    if (!newStats[key]) {
+      newStats[key] = {
+        referenceKey: key,
+        lawTitle: ev.lawTitle,
+        articleNumber: ev.articleNumber,
+        sectionHeader: ev.sectionHeader,
+        totalRatings: 0,
+        ratingsSum: 0,
+        averageRating: 0,
+        mostAccurateVotes: 0,
+        associatedQueries: [],
+        lastRatedAt: ev.timestamp,
+      };
+    }
+    newStats[key].totalRatings += 1;
+    newStats[key].ratingsSum += ev.rating || 5;
+    if (ev.isMostAccurate) newStats[key].mostAccurateVotes += 1;
+    if (ev.query && !newStats[key].associatedQueries.includes(ev.query)) {
+      newStats[key].associatedQueries.push(ev.query);
+    }
+  });
+  Object.values(newStats).forEach((s) => {
+    s.averageRating = s.totalRatings > 0 ? Number((s.ratingsSum / s.totalRatings).toFixed(1)) : 5;
+  });
+  inMemoryStats = newStats;
+
+  try {
+    localStorage.setItem(LOCAL_STORAGE_STATS_KEY, JSON.stringify(inMemoryStats));
+    localStorage.setItem(LOCAL_STORAGE_EVALS_KEY, JSON.stringify(inMemoryEvaluations));
+  } catch {}
+
+  try {
+    await fetch(`/api/references/rate/${id}`, { method: 'DELETE' });
+  } catch {}
+
+  try {
+    const { directDeleteReferenceEvaluationFromFirestore } = await import('./clientFirestore');
+    await directDeleteReferenceEvaluationFromFirestore(id);
+  } catch {}
+
+  notifySync('reference_ratings');
+  return true;
+}
+
+/**
+ * Wipe all reference evaluations and self-learning data completely
+ */
+export async function wipeAllReferenceRatings(): Promise<boolean> {
+  inMemoryEvaluations = [];
+  inMemoryStats = {};
+
+  try {
+    localStorage.removeItem(LOCAL_STORAGE_STATS_KEY);
+    localStorage.removeItem(LOCAL_STORAGE_EVALS_KEY);
+    localStorage.setItem('sanad_ref_clean_zero_v4_2026', 'true');
+  } catch {}
+
+  try {
+    await fetch('/api/references/wipe-all', { method: 'POST' });
+  } catch {}
+
+  try {
+    const { directWipeAllReferenceRatingsFromFirestore } = await import('./clientFirestore');
+    await directWipeAllReferenceRatingsFromFirestore();
+  } catch {}
+
+  notifySync('reference_ratings');
+  return true;
 }
 
 /**

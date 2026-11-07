@@ -135,7 +135,7 @@ interface AdminPortalProps {
 
 // Synchronous client cache purge to permanently prevent resurrection of stale mock data
 if (typeof window !== 'undefined') {
-  const WIPE_VERSION = 'v6_zero_laws_clean_2026';
+  const WIPE_VERSION = 'v7_zero_evaluations_clean_2026';
   try {
     if (localStorage.getItem('sanad_wipe_version') !== WIPE_VERSION) {
       const keysToPurge = [
@@ -152,6 +152,8 @@ if (typeof window !== 'undefined') {
         'sanad_mock_users',
         'pal_laws_count',
         'pal_custom_laws',
+        'sanad_user_reference_evaluations',
+        'sanad_reference_stats_cache',
       ];
       keysToPurge.forEach((k) => localStorage.removeItem(k));
       localStorage.setItem('sanad_wipe_version', WIPE_VERSION);

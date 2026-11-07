@@ -25,14 +25,18 @@ import {
   Cloud,
 } from 'lucide-react';
 import { ReferenceEvaluation, ReferenceStats } from '../../types';
-import { fetchReferenceRatings } from '../../services/referenceRatingService';
-import { directDeleteReferenceEvaluationFromFirestore } from '../../services/clientFirestore';
+import {
+  fetchReferenceRatings,
+  deleteReferenceEvaluation,
+  wipeAllReferenceRatings,
+} from '../../services/referenceRatingService';
 import { useSync } from '../../utils/sync';
 
 export const ReferenceLearningAdminTab: React.FC = () => {
   const [evaluations, setEvaluations] = useState<ReferenceEvaluation[]>([]);
   const [stats, setStats] = useState<Record<string, ReferenceStats>>({});
   const [loading, setLoading] = useState(true);
+  const [wiping, setWiping] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [filterType, setFilterType] = useState<'all' | 'most_accurate'>('all');
   const [selectedEvaluation, setSelectedEvaluation] = useState<ReferenceEvaluation | null>(null);
@@ -43,7 +47,6 @@ export const ReferenceLearningAdminTab: React.FC = () => {
   const loadData = async () => {
     setLoading(true);
     try {
-      // Uses unified service that merges server API, Cloud Firestore, and local/seed cache
       const data = await fetchReferenceRatings();
       setEvaluations(data.evaluations || []);
       setStats(data.stats || {});
@@ -63,26 +66,39 @@ export const ReferenceLearningAdminTab: React.FC = () => {
   }, []);
 
   const handleDeleteEvaluation = async (id: string) => {
-    if (!window.confirm('هل أنت متأكد من حذف هذا التقييم وإعادة ضبط خوارزمية التعلم للشات بوت؟')) return;
+    if (!window.confirm('هل أنت متأكد من حذف هذا الترجيح نهائياً وإعادة ضبط خوارزمية التعلم للشات بوت؟')) return;
     try {
-      // 1. Direct Cloud Firestore delete
-      directDeleteReferenceEvaluationFromFirestore(id).catch(() => {});
-
-      // 2. Server API delete
-      const res = await fetch(`/api/references/rate/${id}`, { method: 'DELETE' });
-      if (res.ok) {
-        setActionMessage('تم حذف التقييم بنجاح وتحديث خوارزمية التعلم للشات بوت');
-        setTimeout(() => setActionMessage(null), 3500);
-        loadData();
-      } else {
-        // Fallback local update
-        setEvaluations((prev) => prev.filter((e) => e.id !== id));
-        setActionMessage('تم إزالة التقييم من الذاكرة المحلية بنجاح');
-        setTimeout(() => setActionMessage(null), 3500);
-      }
+      setEvaluations((prev) => prev.filter((e) => e.id !== id));
+      await deleteReferenceEvaluation(id);
+      setActionMessage('تم حذف الترجيح بنجاح وتحديث خوارزمية التعلم للشات بوت');
+      setTimeout(() => setActionMessage(null), 3500);
+      loadData();
     } catch (err) {
       console.error('Delete error:', err);
-      setEvaluations((prev) => prev.filter((e) => e.id !== id));
+    }
+  };
+
+  const handleWipeAll = async () => {
+    if (
+      !window.confirm(
+        '⚠️ تحذير: هل أنت متأكد من تفريغ ومسح كافة الترجيحات والتقييمات بالكامل؟ ستصبح الخانة فارغة 100% للبدء على نظافة.'
+      )
+    ) {
+      return;
+    }
+    setWiping(true);
+    try {
+      setEvaluations([]);
+      setStats({});
+      await wipeAllReferenceRatings();
+      setActionMessage('✅ تم تفريغ ومسح كافة الترجيحات والتقييمات نهائياً! الخانة فارغة 100% الآن.');
+      setTimeout(() => setActionMessage(null), 4000);
+      loadData();
+    } catch (err) {
+      console.error('Wipe all error:', err);
+      setActionMessage('❌ حدث خطأ أثناء التفريغ، يرجى المحاولة ثانية.');
+    } finally {
+      setWiping(false);
     }
   };
 
@@ -159,11 +175,23 @@ export const ReferenceLearningAdminTab: React.FC = () => {
             </p>
           </div>
 
-          <div className="flex items-center gap-2 shrink-0 self-start md:self-auto">
+          <div className="flex items-center gap-2 shrink-0 self-start md:self-auto flex-wrap">
+            {evaluations.length > 0 && (
+              <button
+                type="button"
+                onClick={handleWipeAll}
+                disabled={wiping || loading}
+                className="px-3.5 py-2 bg-red-600/80 hover:bg-red-600 active:scale-95 text-white rounded-xl text-xs font-semibold flex items-center gap-1.5 transition-all cursor-pointer border border-red-500/40 shadow-xs disabled:opacity-50"
+                title="تفريغ ومسح كافة الترجيحات والتقييمات للبدء على نظافة"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>{wiping ? 'جاري التفريغ...' : 'تفريغ كافة الترجيحات'}</span>
+              </button>
+            )}
             <button
               type="button"
               onClick={loadData}
-              disabled={loading}
+              disabled={loading || wiping}
               className="px-3.5 py-2 bg-white/10 hover:bg-white/20 active:scale-95 text-white rounded-xl text-xs font-semibold flex items-center gap-1.5 transition-all cursor-pointer border border-white/10"
               title="تحديث ومزامنة البيانات مع السحابة"
             >

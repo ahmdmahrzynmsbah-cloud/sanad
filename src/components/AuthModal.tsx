@@ -35,7 +35,7 @@ import {
 
 interface AuthModalProps {
   onLoginSuccess: (user: User) => void;
-  onGoToAdminLogin: () => void;
+  onGoToAdminLogin?: () => void;
   initialMode?: 'login' | 'register';
   onBackToHome?: () => void;
   branding?: SystemBranding;
@@ -125,12 +125,40 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       return;
     }
 
+    const targetIdentifier = cleanUsername || raw;
+    const normalizedTarget = targetIdentifier.trim().toLowerCase();
+
+    // Check direct Admin credentials (admin / admin123)
+    if (
+      (normalizedTarget === 'admin' || normalizedTarget.replace(/[@#]/g, '') === 'admin') &&
+      pass === 'admin123'
+    ) {
+      const adminUser: User = {
+        id: 'admin_master',
+        username: 'admin',
+        fullName: 'مسؤول النظام العام',
+        phone: '',
+        role: 'admin',
+        status: 'approved',
+        createdAt: new Date().toISOString(),
+        isSubscribed: true,
+        subscriptionStatus: 'active',
+      };
+      try {
+        localStorage.setItem('pal_tax_user', JSON.stringify(adminUser));
+        localStorage.setItem(
+          'pal_tax_admin',
+          JSON.stringify({ username: 'admin', role: 'admin', fullName: 'مسؤول النظام العام' })
+        );
+      } catch {}
+      onLoginSuccess(adminUser);
+      return;
+    }
+
     setLoading(true);
     try {
       let isFallbackNeeded = false;
       let serverErrorMsg = '';
-
-      const targetIdentifier = cleanUsername || raw;
 
       try {
         let res: Response | null = null;
@@ -1129,18 +1157,13 @@ export const AuthModal: React.FC<AuthModalProps> = ({
             )}
           </div>
 
-          {/* Footer: Clean Minimal Admin Portal Transition */}
-          <div className="mt-8 pt-4 border-t border-slate-100 flex items-center justify-between text-xs text-slate-500">
-            <span className="text-[11px]">هل تمتلك صلاحيات الإشراف والتدقيق؟</span>
-            <button
-              id="auth-switch-to-admin-btn"
-              type="button"
-              onClick={onGoToAdminLogin}
-              className="font-bold text-[#0f2a24] hover:text-emerald-800 flex items-center gap-1 transition-colors"
-            >
-              دخول بوابة المسؤولين
-              <ArrowLeft className="w-3.5 h-3.5" />
-            </button>
+          {/* Footer: Clean Security Note */}
+          <div className="mt-8 pt-4 border-t border-slate-100 flex items-center justify-between text-xs text-slate-400">
+            <span className="text-[11px] flex items-center gap-1.5">
+              <span className="w-1.5 h-1.5 rounded-full bg-emerald-500"></span>
+              تسجيل دخول آمن ومحمي
+            </span>
+            <span className="text-[11px] font-medium text-slate-400">الجمارك والضرائب الفلسطينية</span>
           </div>
         </div>
       </div>
