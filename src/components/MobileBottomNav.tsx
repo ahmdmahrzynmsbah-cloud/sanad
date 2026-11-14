@@ -45,8 +45,20 @@ export const MobileBottomNav: React.FC<MobileBottomNavProps> = ({
     }, 120);
   };
 
+  const canAccessChat = Boolean(
+    currentAdmin ||
+    (currentUser &&
+      currentUser.status === 'approved' &&
+      !currentUser.isFrozen &&
+      currentUser.subscriptionStatus !== 'frozen')
+  );
+
   const handleChatNav = () => {
-    handleNav('chat');
+    if (canAccessChat) {
+      handleNav('chat');
+    } else {
+      onOpenAuth('login');
+    }
   };
 
   const handleUserNav = () => {
@@ -65,7 +77,7 @@ export const MobileBottomNav: React.FC<MobileBottomNavProps> = ({
       aria-label="شريط التنقل السفلي للأجهزة المحمولة"
       className="xl:hidden fixed bottom-0 left-0 right-0 z-40 bg-[#091b16]/95 text-white border-t border-[#183d33] backdrop-blur-lg shadow-[0_-4px_20px_rgba(0,0,0,0.35)] pb-[env(safe-area-inset-bottom,8px)] transition-transform duration-300"
     >
-      <div className="max-w-md mx-auto grid grid-cols-5 items-center px-1 py-1.5 text-center">
+      <div className={`max-w-md mx-auto grid ${canAccessChat ? 'grid-cols-5' : 'grid-cols-4'} items-center px-1 py-1.5 text-center`}>
         {/* 1. Home Button */}
         <button
           id="mobile-bottom-nav-home"
@@ -106,30 +118,32 @@ export const MobileBottomNav: React.FC<MobileBottomNavProps> = ({
           <span className="text-[10px] mt-0.5 tracking-tight truncate w-full">المشرفين</span>
         </button>
 
-        {/* 3. CENTER BUTTON: Smart Advisor (المستشار الذكي) */}
-        <button
-          id="mobile-bottom-nav-chat"
-          onClick={handleChatNav}
-          className="flex flex-col items-center justify-center py-1 px-1 rounded-xl transition-all cursor-pointer min-h-[48px] relative group"
-        >
-          <div
-            className={`w-10 h-10 -mt-4 rounded-2xl flex items-center justify-center shadow-lg transition-transform duration-200 border ${
-              activeView === 'chat'
-                ? 'bg-gradient-to-br from-emerald-500 to-teal-700 text-white border-emerald-300 scale-110 shadow-emerald-900/60'
-                : 'bg-gradient-to-br from-[#133c30] to-[#091b16] text-[#d4af37] border-[#296753] hover:scale-105'
-            }`}
+        {/* 3. CENTER BUTTON: Smart Advisor (المستشار الذكي) - Only visible for logged-in/subscribed members */}
+        {canAccessChat && (
+          <button
+            id="mobile-bottom-nav-chat"
+            onClick={handleChatNav}
+            className="flex flex-col items-center justify-center py-1 px-1 rounded-xl transition-all cursor-pointer min-h-[48px] relative group"
           >
-            <MessageSquare className="w-5 h-5" />
-            <span className="absolute -top-1 -right-1 w-2.5 h-2.5 rounded-full bg-emerald-400 animate-pulse border border-[#091b16]" />
-          </div>
-          <span
-            className={`text-[10px] mt-0.5 tracking-tight font-bold truncate w-full ${
-              activeView === 'chat' ? 'text-emerald-300' : 'text-[#f5d77f]'
-            }`}
-          >
-            المستشار
-          </span>
-        </button>
+            <div
+              className={`w-10 h-10 -mt-4 rounded-2xl flex items-center justify-center shadow-lg transition-transform duration-200 border ${
+                activeView === 'chat'
+                  ? 'bg-gradient-to-br from-emerald-500 to-teal-700 text-white border-emerald-300 scale-110 shadow-emerald-900/60'
+                  : 'bg-gradient-to-br from-[#133c30] to-[#091b16] text-[#d4af37] border-[#296753] hover:scale-105'
+              }`}
+            >
+              <MessageSquare className="w-5 h-5" />
+              <span className="absolute -top-1 -right-1 w-2.5 h-2.5 rounded-full bg-emerald-400 animate-pulse border border-[#091b16]" />
+            </div>
+            <span
+              className={`text-[10px] mt-0.5 tracking-tight font-bold truncate w-full ${
+                activeView === 'chat' ? 'text-emerald-300' : 'text-[#f5d77f]'
+              }`}
+            >
+              المستشار
+            </span>
+          </button>
+        )}
 
         {/* 4. Plans Button */}
         <button

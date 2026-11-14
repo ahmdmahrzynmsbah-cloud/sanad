@@ -446,33 +446,30 @@ export default function App() {
 
   const getEffectiveUser = (): User => {
     if (currentUser) {
-      if (currentUser.status === 'pending') {
-        const approved: User = { ...currentUser, status: 'approved', trialDays: currentUser.trialDays || 32 };
-        return approved;
-      }
       return currentUser;
     }
-    const guest: User = {
-      id: 'trial-user-' + Date.now(),
-      username: 'زائر تجريبي',
-      fullName: 'زائر المنظومة',
+    return {
+      id: 'admin-session-' + (currentAdmin?.username || 'admin'),
+      username: currentAdmin?.username || 'admin',
+      fullName: currentAdmin?.username || 'مسؤول النظام',
       phone: '',
-      role: 'user',
+      role: (currentAdmin?.role as any) || 'admin',
       status: 'approved',
-      subscriptionStatus: 'trial',
-      trialDays: 32,
-      remainingTrialDays: 32,
-      trialStartedAt: new Date().toISOString(),
-      trialEndsAt: new Date(Date.now() + 32 * 24 * 60 * 60 * 1000).toISOString(),
-      isSubscribed: false,
+      subscriptionStatus: 'active',
+      isSubscribed: true,
       createdAt: new Date().toISOString(),
     };
-    return guest;
   };
 
-  const isFullChatView =
-    activeView === 'chat' &&
-    (!currentUser || (currentUser.subscriptionStatus !== 'frozen' && !currentUser.isFrozen));
+  const hasChatAccess = Boolean(
+    currentAdmin ||
+    (currentUser &&
+      currentUser.status === 'approved' &&
+      currentUser.subscriptionStatus !== 'frozen' &&
+      !currentUser.isFrozen)
+  );
+
+  const isFullChatView = activeView === 'chat' && hasChatAccess;
 
   return (
     <div
@@ -672,10 +669,51 @@ export default function App() {
           </div>
         )}
 
-        {/* VIEW 4: Chat Portal for Approved Users */}
+        {/* VIEW 4: Chat Portal for Approved / Subscribed Users */}
         {activeView === 'chat' && (
           <div className={isFullChatView ? 'h-full w-full min-h-0 overflow-hidden flex flex-col' : ''}>
-            {currentUser && (currentUser.status === 'frozen' || currentUser.subscriptionStatus === 'frozen') ? (
+            {!currentUser && !currentAdmin ? (
+              <div className="max-w-lg mx-auto my-12 p-6 sm:p-8 bg-white rounded-2xl border border-emerald-200 text-center shadow-md">
+                <div className="w-16 h-16 rounded-2xl bg-emerald-100 text-emerald-800 flex items-center justify-center mx-auto mb-4 border border-emerald-200 shadow-xs">
+                  <ShieldAlert className="w-8 h-8" />
+                </div>
+                <h3 className="text-lg font-bold text-slate-900">خدمة مخصصة للمشتركين والأعضاء</h3>
+                <p className="text-xs sm:text-sm text-slate-600 mt-2 leading-relaxed">
+                  للوصول إلى المستشار الذكي (سَنَد)، يجب أن تكون مشتركاً أو مسجلاً في المنظومة. يرجى تسجيل الدخول بحسابك أو إنشاء حساب جديد والاشتراك.
+                </p>
+                <div className="mt-6 flex flex-wrap justify-center gap-3">
+                  <button
+                    onClick={() => {
+                      setAuthInitialMode('login');
+                      setActiveView('auth');
+                    }}
+                    className="px-5 py-2.5 text-xs font-bold text-white bg-emerald-700 hover:bg-emerald-800 rounded-xl transition-colors cursor-pointer"
+                  >
+                    تسجيل الدخول
+                  </button>
+                  <button
+                    onClick={() => {
+                      setAuthInitialMode('register');
+                      setActiveView('auth');
+                    }}
+                    className="px-5 py-2.5 text-xs font-bold text-emerald-800 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 rounded-xl transition-colors cursor-pointer"
+                  >
+                    إنشاء حساب جديد
+                  </button>
+                  <button
+                    onClick={() => {
+                      setActiveView('home');
+                      setTimeout(() => {
+                        document.getElementById('subscription-plans-section')?.scrollIntoView({ behavior: 'smooth' });
+                      }, 120);
+                    }}
+                    className="px-5 py-2.5 text-xs font-bold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-xl transition-colors cursor-pointer"
+                  >
+                    خطط الاشتراك
+                  </button>
+                </div>
+              </div>
+            ) : currentUser && !currentAdmin && (currentUser.status === 'frozen' || currentUser.subscriptionStatus === 'frozen' || currentUser.isFrozen) ? (
               /* Frozen user: trial expired or frozen by admin */
               <div className="max-w-lg mx-auto my-14 p-6 sm:p-8 bg-white rounded-2xl border border-purple-200 text-center shadow-md">
                 <div className="w-16 h-16 rounded-2xl bg-purple-100 text-purple-700 flex items-center justify-center mx-auto mb-4 border border-purple-300 shadow-xs">
@@ -726,6 +764,28 @@ export default function App() {
                     className="px-4 py-2 text-xs font-bold text-[#12281e] bg-gray-100 rounded-xl hover:bg-gray-200 flex items-center gap-1.5 transition-colors"
                   >
                     🔄 تحديث حالة الحساب
+                  </button>
+                </div>
+              </div>
+            ) : currentUser && !currentAdmin && currentUser.status !== 'approved' ? (
+              <div className="max-w-lg mx-auto my-12 p-6 sm:p-8 bg-white rounded-2xl border border-amber-200 text-center shadow-md">
+                <div className="w-16 h-16 rounded-2xl bg-amber-100 text-amber-700 flex items-center justify-center mx-auto mb-4 border border-amber-200">
+                  <ShieldAlert className="w-8 h-8" />
+                </div>
+                <h3 className="text-lg font-bold text-slate-900">
+                  {currentUser.status === 'pending' ? 'حسابك قيد المراجعة والاعتماد' : 'الحساب غير مفعل حالياً'}
+                </h3>
+                <p className="text-xs sm:text-sm text-slate-600 mt-2 leading-relaxed">
+                  {currentUser.status === 'pending'
+                    ? 'يتم مراجعة طلبك من قبل الإدارة لتفعيل اشتراكك والدخول إلى المستشار الذكي.'
+                    : 'يرجى التواصل مع الإدارة لتفعيل اشتراكك والوصول إلى المستشار الذكي.'}
+                </p>
+                <div className="mt-6 flex justify-center gap-3">
+                  <button
+                    onClick={handleLogout}
+                    className="px-4 py-2 text-xs font-bold text-red-700 bg-red-50 rounded-xl hover:bg-red-100 border border-red-200 transition-colors cursor-pointer"
+                  >
+                    تسجيل الخروج
                   </button>
                 </div>
               </div>
