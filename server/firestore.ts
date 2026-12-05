@@ -494,6 +494,108 @@ export async function deleteUserFromFirestore(userId: string): Promise<boolean> 
   }
 }
 
+const MAX_FIRESTORE_TEXT_BYTES = 600_000;
+
+function getUtf8ByteLength(str: string): number {
+  let bytes = 0;
+  for (let i = 0; i < str.length; i++) {
+    const code = str.charCodeAt(i);
+    if (code <= 0x7f) bytes += 1;
+    else if (code <= 0x7ff) bytes += 2;
+    else if (code >= 0xd800 && code <= 0xdbff) {
+      bytes += 4;
+      i++;
+    } else bytes += 3;
+  }
+  return bytes;
+}
+
+function splitTextByUtf8Bytes(text: string, maxBytes: number = MAX_FIRESTORE_TEXT_BYTES): string[] {
+  if (!text) return [''];
+  if (getUtf8ByteLength(text) <= maxBytes) return [text];
+
+  const chunks: string[] = [];
+  let startIdx = 0;
+  let currentBytes = 0;
+
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    let charBytes = 3;
+    let step = 1;
+    if (code <= 0x7f) charBytes = 1;
+    else if (code <= 0x7ff) charBytes = 2;
+    else if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
+      charBytes = 4;
+      step = 2;
+    }
+
+    if (currentBytes + charBytes > maxBytes && i > startIdx) {
+      chunks.push(text.slice(startIdx, i));
+      startIdx = i;
+      currentBytes = 0;
+    }
+
+    currentBytes += charBytes;
+    if (step === 2) i++;
+  }
+
+  if (startIdx < text.length) {
+    chunks.push(text.slice(startIdx));
+  }
+
+  return chunks;
+}
+
+async function deleteChunksForParent(db: Firestore, parentId: string): Promise<void> {
+  try {
+    const chunksCol = collection(db, 'law_chunks');
+    const q = query(chunksCol, where('lawId', '==', parentId));
+    const snap = await getDocs(q);
+    if (!snap.empty) {
+      await Promise.all(snap.docs.map((d) => deleteDoc(d.ref).catch(() => {})));
+    }
+  } catch {}
+}
+
+async function fetchChunksForParent(db: Firestore, parentId: string): Promise<string> {
+  try {
+    const chunksCol = collection(db, 'law_chunks');
+    const q = query(chunksCol, where('lawId', '==', parentId));
+    const snap = await getDocs(q);
+    if (snap.empty) return '';
+    const parts: Array<{ index: number; text: string }> = [];
+    snap.forEach((d) => {
+      const cData = d.data();
+      parts.push({
+        index: typeof cData.index === 'number' ? cData.index : 0,
+        text: String(cData.text || ''),
+      });
+    });
+    parts.sort((a, b) => a.index - b.index);
+    return parts.map((p) => p.text).join('');
+  } catch (err) {
+    handleFirestoreError(`fetchChunksForParent ${parentId}`, err);
+    return '';
+  }
+}
+
+async function writeChunksForParent(db: Firestore, parentId: string, chunks: string[]): Promise<void> {
+  for (let i = 0; i < chunks.length; i += 4) {
+    const batch = chunks.slice(i, i + 4);
+    await Promise.all(
+      batch.map((text, offset) => {
+        const idx = i + offset;
+        const chunkRef = doc(db, 'law_chunks', `${parentId}__chunk__${idx}`);
+        return setDoc(chunkRef, {
+          lawId: parentId,
+          index: idx,
+          text,
+        });
+      })
+    );
+  }
+}
+
 export async function fetchLawsFromFirestore(): Promise<StoredLaw[] | null> {
   if (isQuotaExceeded()) return null;
   const db = initFirestore();
@@ -507,13 +609,31 @@ export async function fetchLawsFromFirestore(): Promise<StoredLaw[] | null> {
     }
 
     const laws: StoredLaw[] = [];
+    const chunkedIndices: number[] = [];
+
     snapshot.forEach((docSnap) => {
-      const data = docSnap.data() as StoredLaw;
-      laws.push({
+      const data = docSnap.data() as StoredLaw & { isChunked?: boolean };
+      const lawObj: StoredLaw = {
         id: docSnap.id,
         ...data,
-      });
+      };
+      const idx = laws.push(lawObj) - 1;
+      if (data.isChunked && !data.content) {
+        chunkedIndices.push(idx);
+      }
     });
+
+    if (chunkedIndices.length > 0) {
+      await Promise.all(
+        chunkedIndices.map(async (idx) => {
+          const assembled = await fetchChunksForParent(db, laws[idx].id);
+          if (assembled) {
+            laws[idx].content = assembled;
+          }
+        })
+      );
+    }
+
     return laws;
   } catch (err) {
     handleFirestoreError('fetchLawsFromFirestore', err);
@@ -527,12 +647,24 @@ export async function saveLawToFirestore(law: StoredLaw): Promise<boolean> {
   if (!db) return false;
 
   try {
+    const rawContent = String(law.content || '');
+    const chunks = splitTextByUtf8Bytes(rawContent, MAX_FIRESTORE_TEXT_BYTES);
+    const isChunked = chunks.length > 1;
+
+    await deleteChunksForParent(db, law.id);
+    if (isChunked) {
+      await writeChunksForParent(db, law.id, chunks);
+    }
+
     const lawRef = doc(db, 'laws', law.id);
     await setDoc(lawRef, {
       id: law.id,
       title: law.title,
       category: law.category,
-      content: law.content,
+      content: isChunked ? '' : rawContent,
+      isChunked,
+      chunkCount: isChunked ? chunks.length : 0,
+      totalChars: rawContent.length,
       sourceFileName: law.sourceFileName || '',
       sourceFileSize: law.sourceFileSize || '',
       pageCount: law.pageCount || 0,
@@ -556,7 +688,26 @@ export async function updateLawInFirestore(
 
   try {
     const lawRef = doc(db, 'laws', lawId);
-    await updateDoc(lawRef, partial as any);
+    const payload: Record<string, any> = { ...partial };
+
+    if (typeof partial.content === 'string') {
+      const chunks = splitTextByUtf8Bytes(partial.content, MAX_FIRESTORE_TEXT_BYTES);
+      const isChunked = chunks.length > 1;
+      await deleteChunksForParent(db, lawId);
+      if (isChunked) {
+        await writeChunksForParent(db, lawId, chunks);
+        payload.content = '';
+        payload.isChunked = true;
+        payload.chunkCount = chunks.length;
+        payload.totalChars = partial.content.length;
+      } else {
+        payload.isChunked = false;
+        payload.chunkCount = 0;
+        payload.totalChars = partial.content.length;
+      }
+    }
+
+    await updateDoc(lawRef, payload);
     return true;
   } catch (err) {
     handleFirestoreError(`updateLawInFirestore ${lawId}`, err);
@@ -572,6 +723,7 @@ export async function deleteLawFromFirestore(lawId: string): Promise<boolean> {
   try {
     const lawRef = doc(db, 'laws', lawId);
     await deleteDoc(lawRef).catch(() => {});
+    await deleteChunksForParent(db, lawId);
 
     try {
       const col = collection(db, 'laws');
@@ -642,13 +794,31 @@ export async function fetchLawRequestsFromFirestore(): Promise<StoredLawRequest[
     }
 
     const requests: StoredLawRequest[] = [];
+    const chunkedIndices: number[] = [];
+
     snapshot.forEach((docSnap) => {
-      const data = docSnap.data() as StoredLawRequest;
-      requests.push({
+      const data = docSnap.data() as StoredLawRequest & { isChunked?: boolean };
+      const reqObj: StoredLawRequest = {
         id: docSnap.id,
         ...data,
-      });
+      };
+      const idx = requests.push(reqObj) - 1;
+      if (data.isChunked && !data.content) {
+        chunkedIndices.push(idx);
+      }
     });
+
+    if (chunkedIndices.length > 0) {
+      await Promise.all(
+        chunkedIndices.map(async (idx) => {
+          const assembled = await fetchChunksForParent(db, requests[idx].id);
+          if (assembled) {
+            requests[idx].content = assembled;
+          }
+        })
+      );
+    }
+
     return requests;
   } catch (err) {
     handleFirestoreError('fetchLawRequestsFromFirestore', err);
@@ -662,12 +832,24 @@ export async function saveLawRequestToFirestore(request: StoredLawRequest): Prom
   if (!db) return false;
 
   try {
+    const rawContent = String(request.content || '');
+    const chunks = splitTextByUtf8Bytes(rawContent, MAX_FIRESTORE_TEXT_BYTES);
+    const isChunked = chunks.length > 1;
+
+    await deleteChunksForParent(db, request.id);
+    if (isChunked) {
+      await writeChunksForParent(db, request.id, chunks);
+    }
+
     const docRef = doc(db, 'law_requests', request.id);
     await setDoc(docRef, {
       id: request.id,
       title: request.title,
       category: request.category || 'جمارك',
-      content: request.content || '',
+      content: isChunked ? '' : rawContent,
+      isChunked,
+      chunkCount: isChunked ? chunks.length : 0,
+      totalChars: rawContent.length,
       description: request.description || '',
       sourceFileName: request.sourceFileName || null,
       sourceFileSize: request.sourceFileSize || null,
@@ -715,6 +897,7 @@ export async function deleteLawRequestFromFirestore(requestId: string): Promise<
   try {
     const docRef = doc(db, 'law_requests', requestId);
     await deleteDoc(docRef).catch(() => {});
+    await deleteChunksForParent(db, requestId);
 
     try {
       const col = collection(db, 'law_requests');

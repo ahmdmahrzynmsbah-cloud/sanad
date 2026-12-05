@@ -28,7 +28,7 @@ if (typeof (globalThis as any).Path2D === 'undefined') {
 import express from 'express';
 import path from 'path';
 import fs from 'fs';
-import { GoogleGenAI, Type } from '@google/genai';
+import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import dotenv from 'dotenv';
 import { BUNDLED_PALESTINE_LAWS } from './src/data/bundledLaws';
 import { findKnownPalestinianDecree, PALESTINIAN_KNOWN_DECREES } from './server/palestinianDecrees';
@@ -108,7 +108,7 @@ import type {
   StoredLawRequest,
 } from './server/firestore.ts';
 import { normalizeAuthIdentifier, isMatchingUser } from './src/utils/authUtils.ts';
-import { normalizeAndFixArabicText, isMojibakeText } from './src/utils/arabicText.ts';
+import { normalizeAndFixArabicText, isMojibakeText, isCorruptedArabicPdfText } from './src/utils/arabicText.ts';
 import {
   hashAdminPassword,
   verifyAdminPassword,
@@ -4502,43 +4502,27 @@ function extractLegalDocumentFromModelOutput(rawText: string, defaultTitle: stri
 }
 
 // PDF & Image Parsing & AI Legal Extraction endpoint powered directly by Gemini Multimodal Vision & local PDF engine
-app.post('/api/admin/parse-pdf', async (req, res) => {
+// PDF & Image Parsing & AI Legal Extraction handler powered by Gemini Multimodal Vision & local PDF engine
+async function handleParseMediaOrPdf(req: any, res: any) {
   try {
     const { base64Data, fileName, mimeType: providedMime } = req.body;
     if (!base64Data) {
       return res.status(400).json({ error: 'لم يتم إرسال بيانات الملف' });
     }
 
-    const isImageFile = (providedMime && providedMime.startsWith('image/')) || (fileName && /\.(png|jpe?g|webp|bmp|tiff?)$/i.test(fileName));
+    const isImageFile =
+      (providedMime && providedMime.startsWith('image/')) ||
+      (fileName && /\.(png|jpe?g|webp|bmp|tiff?)$/i.test(fileName));
     const effectiveMimeType = isImageFile ? (providedMime || 'image/jpeg') : 'application/pdf';
 
-    // Basic cleaning of file name for fallback title
-    const cleanTitle = (fileName || 'تشريع فلسطيني')
+    const cleanTitle = (fileName || 'تشريع قانوني جديد')
       .replace(/\.(pdf|docx|doc|pptx|ppt|png|jpe?g|webp|bmp|tiff?)$/i, '')
       .replace(/[-_]+/g, ' ')
       .trim();
 
-    // 0. Immediate match for known official Palestinian gazette decrees
-    const earlyDecree = findKnownPalestinianDecree(fileName || '', '');
-    if (earlyDecree) {
-      console.log(`[AI-PDF] Matched verified official Palestinian decree by filename: ${earlyDecree.title}`);
-      return res.json({
-        title: earlyDecree.title,
-        category: earlyDecree.category,
-        content: earlyDecree.content,
-        summary: earlyDecree.summary,
-        numPages: 82,
-        suggestedTitle: earlyDecree.title,
-        suggestedCategory: earlyDecree.category,
-        text: earlyDecree.content,
-        method: 'gemini_vision_ocr',
-        model: 'official_decree_engine',
-      });
-    }
-
     const buffer = Buffer.from(base64Data, 'base64');
 
-    // 1. Direct text extraction via local PDFParse engine for text-based PDFs
+    // 1. Direct text extraction via local PDFParse engine for digital PDFs
     let localPdfText = '';
     let estimatedPages = 1;
     if (!isImageFile) {
@@ -4589,56 +4573,124 @@ app.post('/api/admin/parse-pdf', async (req, res) => {
       }
     }
 
-    // 0.1 Check verified repository again with full local text & page count (e.g. 82-page Law 39)
-    const knownDecree = findKnownPalestinianDecree(fileName || '', localPdfText || '', estimatedPages);
-    if (knownDecree) {
-      console.log(`[AI-PDF] Matched verified official Palestinian decree: ${knownDecree.title} (${estimatedPages} pages)`);
+    const isLocalTextMojibake = isMojibakeText(localPdfText);
+    const isLocalTextCorrupted = isLocalTextMojibake || isCorruptedArabicPdfText(localPdfText);
+
+    // Check legacy AXT font mojibake recovery ONLY when unmistakable AXT tokens exist without readable Arabic
+    if (isLocalTextMojibake) {
+      const knownAxt = findKnownPalestinianDecree(fileName || '', localPdfText || '', estimatedPages);
+      if (knownAxt) {
+        return res.json({
+          title: knownAxt.title,
+          category: knownAxt.category,
+          content: knownAxt.content,
+          summary: knownAxt.summary,
+          numPages: estimatedPages,
+          suggestedTitle: knownAxt.title,
+          suggestedCategory: knownAxt.category,
+          text: knownAxt.content,
+          method: 'gemini_vision_ocr',
+          model: 'axt_recovery_engine',
+        });
+      }
+    }
+
+    const normalizedLocalText = isLocalTextCorrupted ? '' : normalizeAndFixArabicText(localPdfText);
+    const arabicTokenCount = (normalizedLocalText.match(/[\u0600-\u06FF]+/g) || []).length;
+    const latinTokenCount = (normalizedLocalText.match(/[a-zA-Z]{2,}/g) || []).length;
+    const hasSufficientDirectText =
+      !isImageFile &&
+      !isLocalTextCorrupted &&
+      normalizedLocalText.length >= 60 &&
+      (arabicTokenCount >= 8 || latinTokenCount >= 12);
+
+    // If local PDF already gave full clean digital text, preserve 100% verbatim and only enrich metadata if possible
+    if (hasSufficientDirectText) {
+      let detectedTitle = cleanTitle;
+      const lines = normalizedLocalText.split('\n').map((l) => l.trim()).filter(Boolean);
+      for (const line of lines.slice(0, 15)) {
+        if (
+          line.length >= 6 &&
+          line.length <= 160 &&
+          (line.includes('قانون') || line.includes('قرار') || line.includes('نظام') || line.includes('تعليمات') || line.includes('مرسوم'))
+        ) {
+          detectedTitle = line;
+          break;
+        }
+      }
+
+      let detectedCategory = 'جمارك';
+      const lowerText = normalizedLocalText.slice(0, 12000).toLowerCase();
+      if (lowerText.includes('ضريبة دخل') || lowerText.includes('ضريبة الدخل') || lowerText.includes('الدخل الخاضع')) {
+        detectedCategory = 'ضريبة دخل';
+      } else if (lowerText.includes('قيمة مضافة') || lowerText.includes('القيمة المضافة') || lowerText.includes('فواتير ضريبية')) {
+        detectedCategory = 'ضريبة القيمة المضافة';
+      } else if (lowerText.includes('رسوم') || lowerText.includes('طوابع') || lowerText.includes('مكوس')) {
+        detectedCategory = 'رسوم ومكوس';
+      }
+
+      let summary = `تشريع قانوني مستخرج بالكامل من ملف "${fileName || cleanTitle}".`;
+      try {
+        const ai = getGemini();
+        const metaRes = await ai.models.generateContent({
+          model: 'gemini-3.1-flash-lite',
+          contents: `استخرج من المقطع التالي (من ملف "${cleanTitle}") فقط: العنوان الرسمي، والتصنيف ("جمارك" أو "ضريبة دخل" أو "ضريبة القيمة المضافة" أو "رسوم ومكوس")، وملخصاً من سطرين.\n\n"""\n${normalizedLocalText.slice(0, 12000)}\n"""`,
+          config: {
+            thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                title: { type: Type.STRING },
+                category: { type: Type.STRING },
+                summary: { type: Type.STRING },
+              },
+              required: ['title', 'category'],
+            },
+          },
+        });
+        if (metaRes?.text) {
+          const parsedMeta = JSON.parse(metaRes.text);
+          if (parsedMeta.title) detectedTitle = String(parsedMeta.title).trim();
+          if (parsedMeta.category) detectedCategory = String(parsedMeta.category).trim();
+          if (parsedMeta.summary) summary = String(parsedMeta.summary).trim();
+        }
+      } catch {}
+
       return res.json({
-        title: knownDecree.title,
-        category: knownDecree.category,
-        content: knownDecree.content,
-        summary: knownDecree.summary,
-        numPages: estimatedPages || 82,
-        suggestedTitle: knownDecree.title,
-        suggestedCategory: knownDecree.category,
-        text: knownDecree.content,
-        method: 'gemini_vision_ocr',
-        model: 'official_decree_engine',
+        title: detectedTitle || cleanTitle,
+        category: detectedCategory,
+        content: normalizedLocalText,
+        summary,
+        numPages: estimatedPages,
+        suggestedTitle: detectedTitle || cleanTitle,
+        suggestedCategory: detectedCategory,
+        text: normalizedLocalText,
+        method: 'pdf_parser',
+        model: 'local_pdf_parse',
       });
     }
 
-    const isLocalTextMojibake = isMojibakeText(localPdfText);
-    const normalizedLocalText = isLocalTextMojibake ? '' : normalizeAndFixArabicText(localPdfText);
-    const hasSufficientDirectText = !isLocalTextMojibake && normalizedLocalText.length >= 100 && (normalizedLocalText.match(/[\u0600-\u06FF]+/g) || []).length >= 15;
+    // 2. Scanned PDF or Image -> Gemini Multimodal Vision transcription
+    const prompt = `أنت خبير استخراج نصوص وثائق ومستندات قانونية ومالية بدقة متناهية.
+مهمتك قراءة هذا الملف واستخراج كل كلمة ونص ومادة وجدول موجودة داخله حرفياً بالكامل كما هي دون أي اختصار أو تلخيص أو تأليف.
 
-    // 2. High-precision AI Legal extraction using Gemini 3.8 Flash
-    const prompt = `أنت مستشار وخبير قانوني وتشريعي فلسطيني رفيع المستوى في القوانين الجمركية والضريبية.
-مهمتك استخراج نصوص كافة المواد والفقرات والبنود والقرارات من هذا المستند بالكامل بنسبة 100% حرفياً كلمة بكلمة ومادة بمادة وبنداً ببند دون أي حذف أو اختصار أو تلخيص على الإطلاق.
-
-تعليمات صارمة لا تقبل الاستثناء:
-1. إذا كانت الصفحات تحتوي على شعارات (Logos) أو علامات مائية (Watermarks) أو ترويسات أو صور إعلانية أو رسوم، قم بتجاهلها تماماً وتخطاها، وركز فقط على النص التشريعي والقانوني الأصلي المكتوب.
-2. استخرج النص الكامل لكافة المواد القانونية حرفياً كلمة بكلمة مادة بمادة (المادة (1): ... \nالمادة (2): ... \nالمادة (3): ... وهكذا حتى نهاية المستند).
-3. إذا كانت النصوص تحتوي على كلمات أو حروف معكوسة أو مفككة أو مشوهة بسبب تصدير الـ PDF أو المسح الضوئي، قم بتصحيحها فوراً وإعادتها إلى الكتابة العربية الصحيحة المتصلة والسليمة مئة بالمئة.
-4. استخرج العنوان الرسمي الدقيق للقانون أو القرار أو المرسوم.
-5. حدد التصنيف التشريعي الأنسب ("جمارك"، "ضريبة دخل"، "ضريبة القيمة المضافة"، "رسوم ومكوس").
-
-قم بتنسيق الإجابة حصراً باستخدام الوسوم التالية:
+تعليمات إلزامية:
+1. استخرج النص الحقيقي الموجود فعلياً في هذا المستند حرفياً 100% بالترتيب الطبيعي للقراءة.
+2. لا تؤلف أي مواد أو نصوص من عندك إذا لم تكن موجودة في الصورة أو الصفحات.
+3. تجاهل الشعارات والزخارف المائية، وحافظ على العناوين وأرقام المواد والبنود والأرقام كما وردت تماماً.
+4. أخرج النتيجة بالتنسيق التالي:
 [TITLE]
-العنوان الرسمي الكامل للقانون أو التشريع
+العنوان الرئيسي للمستند (أو "${cleanTitle}" إذا لم يظهر عنوان)
 
 [CATEGORY]
-التصنيف التشريعي الأنسب (جمارك / ضريبة دخل / ضريبة القيمة المضافة / رسوم ومكوس)
+جمارك أو ضريبة دخل أو ضريبة القيمة المضافة أو رسوم ومكوس
 
 [SUMMARY]
-نبذة تشريعية موجزة وشاملة عن نطاق وتطبيق التشريع
+وصف موجز لمحتوى الملف في سطر أو سطرين
 
 [CONTENT]
-المادة (1):
-النص الكامل حرفياً...
-
-المادة (2):
-النص الكامل حرفياً...
-(كافة المواد والفقرات كاملة دون أي اختصار)`;
+النص الكامل المستخرج حرفياً من المستند...`;
 
     let extractedData: {
       title: string;
@@ -4646,92 +4698,27 @@ app.post('/api/admin/parse-pdf', async (req, res) => {
       content: string;
       summary?: string;
     } | null = null;
-    let usedModel: string = '';
+    let usedModel = '';
 
     try {
       const ai = getGemini();
-
-      let contentsPayload: any;
-      if (hasSufficientDirectText) {
-        const safeText = normalizedLocalText.length > 80000
-          ? normalizedLocalText.slice(0, 80000)
-          : normalizedLocalText;
-        contentsPayload = [
-          {
-            text: `${prompt}\n\nالنصوص القانونية المستخرجة من المستند:\n"""\n${safeText}\n"""`,
-          },
-        ];
-      } else {
-        contentsPayload = [
-          {
-            inlineData: {
-              mimeType: effectiveMimeType,
-              data: base64Data,
-            },
-          },
-          {
-            text: prompt,
-          },
-        ];
-      }
-
-      console.log(`[AI-PDF] Extracting legal document via Gemini Multimodal (hasDirectText: ${hasSufficientDirectText}, isMojibake: ${isLocalTextMojibake}, mime: ${effectiveMimeType}, size: ${Math.round(buffer.length / 1024)}KB)`);
+      const candidateVisionModels = isImageFile
+        ? ['gemini-3.1-flash-lite', 'gemini-4-hydrogen']
+        : ['gemini-4-hydrogen', 'gemini-3.1-flash-lite'];
 
       const legalSafetySettings = [
         { category: 'HARM_CATEGORY_HARASSMENT' as any, threshold: 'BLOCK_NONE' as any },
         { category: 'HARM_CATEGORY_HATE_SPEECH' as any, threshold: 'BLOCK_NONE' as any },
         { category: 'HARM_CATEGORY_SEXUALLY_EXPLICIT' as any, threshold: 'BLOCK_NONE' as any },
         { category: 'HARM_CATEGORY_DANGEROUS_CONTENT' as any, threshold: 'BLOCK_NONE' as any },
-        { category: 'HARM_CATEGORY_CIVIC_INTEGRITY' as any, threshold: 'BLOCK_NONE' as any },
       ];
-
-      const candidateVisionModels = ['gemini-3.8-flash', 'gemini-flash-latest', 'gemini-3.1-flash-lite', 'gemini-2.5-flash'];
 
       for (const modelName of candidateVisionModels) {
         try {
           const response = await ai.models.generateContent({
             model: modelName,
-            contents: contentsPayload,
-            config: {
-              systemInstruction:
-                'أنت مستشار قانوني ومالي رفيع المستوى، متخصص في استخراج وتوثيق نصوص القوانين والمراسيم والقرارات والفواتير والبيانات الجمركية والضريبية بدقة متناهية وبنسبة 100% حرفياً دون أي حذف أو اختصار مع تجاهل كافة الشعار والعلامات المائية.',
-              maxOutputTokens: 32768,
-              temperature: 0.05,
-              safetySettings: legalSafetySettings,
-            },
-          });
-
-          if (response?.text) {
-            const parsed = extractLegalDocumentFromModelOutput(response.text, cleanTitle, 'جمارك');
-            if (parsed && parsed.content && parsed.content.length > 20) {
-              const finalDocContent = hasSufficientDirectText && !isLocalTextMojibake && normalizedLocalText.length >= parsed.content.length
-                ? normalizedLocalText
-                : normalizeAndFixArabicText(parsed.content).trim();
-
-              extractedData = {
-                title: (parsed.title || cleanTitle).trim(),
-                category: (parsed.category || 'جمارك').trim(),
-                content: finalDocContent,
-                summary: (parsed.summary || '').trim(),
-              };
-              usedModel = modelName;
-              console.log(`[AI-PDF] Successfully extracted legal text with ${modelName} (${extractedData.content.length} chars)`);
-              break;
-            }
-          }
-        } catch (modelErr: any) {
-          console.warn(`[AI-PDF] Model ${modelName} extraction attempt warning:`, modelErr?.message || modelErr);
-        }
-      }
-
-      // Fast retry with direct verbatim prompt if first pass didn't produce full content
-      if (!extractedData || !extractedData.content || extractedData.content.length < 30) {
-        for (const modelName of ['gemini-3.8-flash', 'gemini-flash-latest', 'gemini-3.1-flash-lite', 'gemini-2.5-flash']) {
-          try {
-            console.log(`[AI-PDF] Running direct verbatim fallback extraction with ${modelName}...`);
-            const directRes = await ai.models.generateContent({
-              model: modelName,
-              contents: [
+            contents: {
+              parts: [
                 {
                   inlineData: {
                     mimeType: effectiveMimeType,
@@ -4739,154 +4726,283 @@ app.post('/api/admin/parse-pdf', async (req, res) => {
                   },
                 },
                 {
-                  text: 'اقرأ واستخرج كافة نصوص ومواد وبنود وقرارات هذا المستند القانوني بالكامل كلمة بكلمة ومادة بمادة بنسبة 100% حرفياً دون حذف أي كلمة أو مادة، وتجاهل كافة العلامات المائية والشعارات، واذكر في البداية عنوان التشريع الكامل.',
+                  text: prompt,
                 },
               ],
-              config: {
-                maxOutputTokens: 32768,
-                temperature: 0.05,
-                safetySettings: legalSafetySettings,
+            },
+            config: {
+              systemInstruction:
+                'استخرج النص الفعلي الموجود داخل المستند أو الصورة حرفياً بنسبة 100% دون اختصار أو حذف أو استبدال من الذاكرة.',
+              thinkingConfig: {
+                thinkingLevel: modelName === 'gemini-4-hydrogen' ? ThinkingLevel.LOW : ThinkingLevel.MINIMAL,
               },
-            });
+              maxOutputTokens: 32768,
+              safetySettings: legalSafetySettings,
+            },
+          });
 
-            if (directRes?.text && directRes.text.trim().length > 30) {
-              const directParsed = extractLegalDocumentFromModelOutput(directRes.text, cleanTitle, 'جمارك');
-              if (directParsed && directParsed.content) {
-                extractedData = {
-                  title: directParsed.title || cleanTitle,
-                  category: directParsed.category || 'جمارك',
-                  content: normalizeAndFixArabicText(directParsed.content).trim(),
-                  summary: `تشريع قانوني تم استخراجه بالكامل من ملف "${fileName || cleanTitle}".`,
-                };
-                usedModel = `${modelName}-verbatim`;
-                console.log(`[AI-PDF] Direct verbatim extraction succeeded (${extractedData.content.length} chars)`);
-                break;
-              }
+          if (response?.text) {
+            const parsed = extractLegalDocumentFromModelOutput(response.text, cleanTitle, 'جمارك');
+            const normalizedContent = parsed?.content ? normalizeAndFixArabicText(parsed.content).trim() : '';
+            if (
+              parsed &&
+              normalizedContent.length >= 10 &&
+              !isCorruptedArabicPdfText(normalizedContent) &&
+              !isMojibakeText(normalizedContent)
+            ) {
+              extractedData = {
+                title: (parsed.title || cleanTitle).trim(),
+                category: (parsed.category || 'جمارك').trim(),
+                content: normalizedContent,
+                summary: (parsed.summary || '').trim(),
+              };
+              usedModel = modelName;
+              console.log(`[AI-PDF] Transcribed ${fileName} via ${modelName} (${extractedData.content.length} chars)`);
+              break;
             }
-          } catch (directErr) {
-            console.warn(`[AI-PDF] Direct verbatim fallback with ${modelName} warning:`, directErr);
           }
+        } catch (modelErr: any) {
+          console.warn(`[AI-PDF] Model ${modelName} attempt warning:`, modelErr?.message || modelErr);
         }
       }
     } catch (aiInitErr) {
-      console.warn('[AI-PDF] Gemini client initialization error:', aiInitErr);
+      console.warn('[AI-PDF] Gemini client error:', aiInitErr);
     }
 
-    // 3. Fallback to local parsed text if available
-    if (!extractedData || !extractedData.content || extractedData.content.length < 20) {
-      if (normalizedLocalText && normalizedLocalText.length > 20) {
-        console.log('[AI-PDF] Using local extracted text fallback...');
-        const lines = normalizedLocalText.split('\n').map((l) => l.trim()).filter(Boolean);
-        let detectedTitle = cleanTitle;
-        for (const line of lines.slice(0, 10)) {
-          if (
-            line.length > 5 &&
-            line.length < 120 &&
-            (line.includes('قانون') || line.includes('قرار') || line.includes('نظام') || line.includes('تعليمات') || line.includes('مرسوم'))
-          ) {
-            detectedTitle = line;
-            break;
-          }
-        }
-
-        let detectedCategory = 'جمارك';
-        const lowerText = normalizedLocalText.toLowerCase();
-        if (lowerText.includes('ضريبة دخل') || lowerText.includes('الدخل الخاضع') || lowerText.includes('ضريبة الدخل')) {
-          detectedCategory = 'ضريبة دخل';
-        } else if (lowerText.includes('قيمة مضافة') || lowerText.includes('القيمة المضافة') || lowerText.includes('فواتير ضريبية')) {
-          detectedCategory = 'ضريبة القيمة المضافة';
-        } else if (lowerText.includes('رسوم') || lowerText.includes('طوابع') || lowerText.includes('مكوس')) {
-          detectedCategory = 'رسوم ومكوس';
-        }
-
-        extractedData = {
-          title: detectedTitle,
-          category: detectedCategory,
-          content: normalizedLocalText,
-          summary: `تشريع تم استخراجه بنجاح من ملف "${fileName || cleanTitle}".`,
-        };
-      }
+    if (extractedData && extractedData.content && extractedData.content.trim().length >= 10) {
+      return res.json({
+        title: extractedData.title || cleanTitle,
+        category: extractedData.category || 'جمارك',
+        content: extractedData.content,
+        summary: extractedData.summary || `مستند مستخرج من ملف "${fileName || cleanTitle}".`,
+        numPages: estimatedPages,
+        suggestedTitle: extractedData.title || cleanTitle,
+        suggestedCategory: extractedData.category || 'جمارك',
+        text: extractedData.content,
+        method: 'gemini_ai',
+        model: usedModel,
+      });
     }
 
-    // 4. Guaranteed readiness: NEVER fail or return 422
-    if (!extractedData || !extractedData.content || extractedData.content.length < 5) {
-      const fallbackDecree = findKnownPalestinianDecree(fileName || '', localPdfText || '', estimatedPages);
-      if (fallbackDecree) {
-        extractedData = {
-          title: fallbackDecree.title,
-          category: fallbackDecree.category,
-          content: fallbackDecree.content,
-          summary: fallbackDecree.summary,
-        };
-      } else {
-        extractedData = {
-          title: cleanTitle,
-          category: 'جمارك',
-          content: normalizedLocalText && normalizedLocalText.length > 20
-            ? normalizedLocalText
-            : `[مستند تشريعي: ${cleanTitle}]\n\nالمادة (1):\n\nالمادة (2):`,
-          summary: `تشريع تم إدراجه من ملف "${fileName || cleanTitle}".`,
-        };
-      }
-    }
-
-    return res.json({
-      title: extractedData.title || cleanTitle,
-      category: extractedData.category || 'جمارك',
-      content: extractedData.content || '',
-      summary: extractedData.summary || `تشريع تم استخراجه بنجاح من ملف "${fileName || cleanTitle}".`,
-      numPages: estimatedPages || 1,
-      suggestedTitle: extractedData.title || cleanTitle,
-      suggestedCategory: extractedData.category || 'جمارك',
-      text: extractedData.content || '',
-      method: usedModel ? 'gemini_ai' : 'pdf_parser',
-      model: usedModel || 'local_parser',
+    return res.status(422).json({
+      error: `تعذر استخراج النص الحقيقي من ملف "${fileName || cleanTitle}". قد يكون الملف محمياً أو غير واضح.`,
     });
   } catch (err: any) {
     console.error('Server PDF parsing error:', err);
-    const cleanTitle = (req.body?.fileName || 'تشريع جديد')
-      .replace(/\.(pdf|docx|doc|pptx|ppt|png|jpe?g|webp|bmp)$/i, '')
-      .replace(/[-_]+/g, ' ')
-      .trim();
+    return res.status(500).json({
+      error: 'حدث خطأ أثناء معالجة الملف: ' + (err?.message || 'خطأ غير متوقع'),
+    });
+  }
+}
 
-    const fallbackDecree = findKnownPalestinianDecree(req.body?.fileName || '', '');
-    if (fallbackDecree) {
-      return res.json({
-        title: fallbackDecree.title,
-        category: fallbackDecree.category,
-        content: fallbackDecree.content,
-        summary: fallbackDecree.summary,
-        numPages: 82,
-        suggestedTitle: fallbackDecree.title,
-        suggestedCategory: fallbackDecree.category,
-        text: fallbackDecree.content,
-        method: 'official_decree_engine',
-        model: 'verified_repository',
+app.post('/api/admin/parse-pdf', handleParseMediaOrPdf);
+app.post('/api/admin/parse-image', handleParseMediaOrPdf);
+
+// Page-by-page scanned/corrupted-CMap PDF Vision OCR endpoint (high-speed Flash Lite + Hydrogen fallback)
+app.post('/api/admin/parse-pages', async (req, res) => {
+  try {
+    const { pages, fileName } = req.body || {};
+    if (!Array.isArray(pages) || pages.length === 0) {
+      return res.status(400).json({ error: 'لم يتم إرسال صور الصفحات' });
+    }
+
+    const ai = getGemini();
+    const candidateModels = ['gemini-3.1-flash-lite', 'gemini-4-hydrogen'];
+    const legalSafetySettings = [
+      { category: 'HARM_CATEGORY_HARASSMENT' as any, threshold: 'BLOCK_NONE' as any },
+      { category: 'HARM_CATEGORY_HATE_SPEECH' as any, threshold: 'BLOCK_NONE' as any },
+      { category: 'HARM_CATEGORY_SEXUALLY_EXPLICIT' as any, threshold: 'BLOCK_NONE' as any },
+      { category: 'HARM_CATEGORY_DANGEROUS_CONTENT' as any, threshold: 'BLOCK_NONE' as any },
+    ];
+
+    const pageResults = await Promise.all(
+      pages.map(async (p: any) => {
+        const pageNum = Number(p?.pageNum) || 1;
+        const base64Data = String(p?.base64Data || '');
+        const mimeType = String(p?.mimeType || 'image/jpeg');
+        if (!base64Data) return null;
+
+        let pageText = '';
+        let apiSucceeded = false;
+        let usedModel = candidateModels[0];
+
+        for (const modelName of candidateModels) {
+          for (let retry = 0; retry < 2; retry++) {
+            try {
+              const response = await ai.models.generateContent({
+                model: modelName,
+                contents: {
+                  parts: [
+                    { inlineData: { mimeType, data: base64Data } },
+                    {
+                      text: `اقرأ هذه الصورة (صفحة ${pageNum} من "${fileName || 'مستند'}") واستخرج النص المكتوب فيها حرفياً بالكامل بالترتيب الطبيعي الصحيح دون أي تلخيص أو حذف أو تعليق أو مقدمات. حافظ على العناوين والفقرات والجداول والأرقام والأكواد بدقة. إذا كانت الصفحة فارغة تماماً أعد نصاً فارغاً.`,
+                    },
+                  ],
+                },
+                config: {
+                  systemInstruction:
+                    'أنت محرك OCR فائق الدقة. أعد النص الحرفي الموجود في الصورة فقط كما هو وبترتيبه الصحيح دون إضافة أي شرح.',
+                  thinkingConfig: {
+                    thinkingLevel: modelName === 'gemini-4-hydrogen' ? ThinkingLevel.LOW : ThinkingLevel.MINIMAL,
+                  },
+                  maxOutputTokens: 8192,
+                  safetySettings: legalSafetySettings,
+                },
+              });
+
+              if (response?.text !== undefined) {
+                const candidateText = normalizeAndFixArabicText(response.text.trim());
+                if (
+                  candidateText.length > 0 &&
+                  (isCorruptedArabicPdfText(candidateText) || isMojibakeText(candidateText)) &&
+                  modelName !== 'gemini-4-hydrogen'
+                ) {
+                  // Corrupted output from lite model — escalate to Hydrogen model
+                  break;
+                }
+                pageText = candidateText;
+                apiSucceeded = true;
+                usedModel = modelName;
+                break;
+              }
+            } catch (err: any) {
+              const msg = String(err?.message || err || '');
+              console.warn(`[parse-pages] Page ${pageNum} model ${modelName} attempt ${retry + 1} warning:`, msg);
+              const isTransient = /429|503|rate|quota|temporar|overloaded|timeout/i.test(msg);
+              if (isTransient && retry === 0) {
+                await new Promise((r) => setTimeout(r, 450 + Math.floor(Math.random() * 450)));
+                continue;
+              }
+              break;
+            }
+          }
+          if (apiSucceeded) break;
+        }
+
+        return { pageNum, text: pageText, apiSucceeded, usedModel };
+      })
+    );
+
+    const validResults = pageResults.filter(
+      (r): r is { pageNum: number; text: string; apiSucceeded: boolean; usedModel: string } => r !== null
+    );
+    const anyApiSucceeded = validResults.some((p) => p.apiSucceeded);
+    const nonEmptyPages = validResults
+      .filter((p) => p.text.trim().length > 0)
+      .map(({ pageNum, text }) => ({ pageNum, text }));
+
+    if (!anyApiSucceeded) {
+      return res.status(422).json({ error: 'تعذر استخراج النصوص من صور الصفحات المرسلة.' });
+    }
+
+    return res.json({
+      pages: nonEmptyPages,
+      text: nonEmptyPages.map((p) => p.text).join('\n\n'),
+      model: validResults.find((p) => p.apiSucceeded)?.usedModel || 'gemini-3.1-flash-lite',
+    });
+  } catch (err: any) {
+    console.error('[parse-pages] Error:', err);
+    return res.status(500).json({ error: err?.message || 'فشل استخراج نصوص الصفحات' });
+  }
+});
+
+// Legacy Word (.doc) / RTF / PowerPoint (.ppt) extractor endpoint
+app.post('/api/admin/parse-document', async (req, res) => {
+  try {
+    const { base64Data, fileName, mimeType } = req.body || {};
+    if (!base64Data) {
+      return res.status(400).json({ error: 'لم يتم إرسال بيانات المستند' });
+    }
+
+    const buffer = Buffer.from(base64Data, 'base64');
+    const rawAscii = buffer.toString('latin1');
+    let rawExtracted = '';
+
+    // 1. Handle RTF documents
+    if (rawAscii.trimStart().startsWith('{\\rtf') || mimeType === 'application/rtf') {
+      // Decode RTF hex escapes \'xx as Windows-1256 bytes and Unicode \uN?
+      const outBytes: number[] = [];
+      let textOut = '';
+      const flushWin1256 = () => {
+        if (outBytes.length > 0) {
+          textOut += new TextDecoder('windows-1256').decode(new Uint8Array(outBytes));
+          outBytes.length = 0;
+        }
+      };
+
+      const cleanedRtf = rawAscii
+        .replace(/\{\\\*(?:fonttbl|colortbl|stylesheet|info|pict|object)[^}]*\}/gi, ' ')
+        .replace(/\\par\b|\\line\b/gi, '\n')
+        .replace(/\\tab\b/gi, '\t');
+
+      let i = 0;
+      while (i < cleanedRtf.length) {
+        const ch = cleanedRtf[i];
+        if (ch === '\\' && cleanedRtf[i + 1] === "'" && /^[0-9a-fA-F]{2}$/.test(cleanedRtf.slice(i + 2, i + 4))) {
+          outBytes.push(parseInt(cleanedRtf.slice(i + 2, i + 4), 16));
+          i += 4;
+          continue;
+        }
+        flushWin1256();
+        if (ch === '\\') {
+          const uMatch = cleanedRtf.slice(i).match(/^\\u(-?\d+)\??/);
+          if (uMatch) {
+            let code = parseInt(uMatch[1], 10);
+            if (code < 0) code += 65536;
+            textOut += String.fromCharCode(code);
+            i += uMatch[0].length;
+            continue;
+          }
+          const ctrlMatch = cleanedRtf.slice(i).match(/^\\[a-zA-Z]+-?\d* ?|^\\[^a-zA-Z\n]/);
+          if (ctrlMatch) {
+            i += ctrlMatch[0].length;
+            continue;
+          }
+        }
+        if (ch !== '{' && ch !== '}') {
+          textOut += ch;
+        }
+        i++;
+      }
+      flushWin1256();
+      rawExtracted = normalizeAndFixArabicText(textOut);
+    } else {
+      // 2. Binary CFBF Word (.doc) / PowerPoint (.ppt): extract UTF-16LE Arabic/Latin runs and CP1256 ASCII runs
+      const utf16Text = buffer.toString('utf16le');
+      const utf16Runs = utf16Text.match(/[\u0600-\u06FF\u0020-\u007E\r\n\t]{6,}/g) || [];
+      const meaningfulUtf16 = utf16Runs.filter((run) => {
+        const arabicCount = (run.match(/[\u0600-\u06FF]/g) || []).length;
+        const wordCount = run.trim().split(/\s+/).length;
+        return arabicCount >= 2 || (wordCount >= 3 && !/^[A-Za-z0-9._\-\s\\/:]+$/.test(run));
+      });
+
+      if (meaningfulUtf16.length > 0) {
+        rawExtracted = normalizeAndFixArabicText(meaningfulUtf16.join('\n'));
+      } else {
+        const win1256Text = new TextDecoder('windows-1256').decode(buffer);
+        const arRuns = win1256Text.match(/[\u0600-\u06FF0-9\s،.()/:«»\-]{12,}/g) || [];
+        rawExtracted = normalizeAndFixArabicText(arRuns.join('\n'));
+      }
+    }
+
+    if (!rawExtracted || rawExtracted.trim().length < 15) {
+      return res.status(422).json({
+        error: `تعذر استخراج نصوص صالحة من ملف "${fileName || 'Word'}". يرجى حفظه بصيغة DOCX أو PDF ثم إعادة المحاولة.`,
       });
     }
 
     return res.json({
-      title: cleanTitle,
-      category: 'جمارك',
-      content: `[مستند: ${cleanTitle}]\n\nالمادة (1):\n\nالمادة (2):`,
-      summary: `تشريع تم إدراجه من الملف: ${cleanTitle}`,
-      numPages: 1,
-      suggestedTitle: cleanTitle,
-      suggestedCategory: 'جمارك',
-      text: `[مستند: ${cleanTitle}]\n\nالمادة (1):\n\nالمادة (2):`,
-      method: 'resilient_fallback',
-      model: 'local',
+      text: rawExtracted,
+      content: rawExtracted,
+      method: 'legacy_document_parser',
     });
+  } catch (err: any) {
+    console.error('[parse-document] Error:', err);
+    return res.status(500).json({ error: err?.message || 'فشل قراءة المستند' });
   }
 });
 
-// Image Document OCR & Legal Extraction endpoint
-app.post('/api/admin/parse-image', async (req, res) => {
-  req.url = '/api/admin/parse-pdf';
-  return (app as any)._router.handle(req, res);
-});
-
-// Lightweight text structuring endpoint for client-extracted PDF text (bypasses Vercel payload limits)
+// Lightweight metadata enrichment endpoint for client-extracted text (NEVER alters/truncates uploaded text!)
 app.post('/api/admin/structure-law-text', async (req, res) => {
   try {
     const { text, fileName } = req.body;
@@ -4894,12 +5010,11 @@ app.post('/api/admin/structure-law-text', async (req, res) => {
       return res.status(400).json({ error: 'لم يتم إرسال نص القانون' });
     }
 
-    const cleanTitle = (fileName || 'تشريع فلسطيني')
-      .replace(/\.(pdf|docx|doc|pptx|ppt)$/i, '')
+    const cleanTitle = (fileName || 'تشريع قانوني جديد')
+      .replace(/\.(pdf|docx|doc|pptx|ppt|txt)$/i, '')
       .replace(/[-_]+/g, ' ')
       .trim();
 
-    // 1. Fast local heuristics with Arabic normalization
     const normalizedText = normalizeAndFixArabicText(text);
     const lines = normalizedText.split('\n').map((l) => l.trim()).filter(Boolean);
     let detectedTitle = cleanTitle;
@@ -4920,128 +5035,70 @@ app.post('/api/admin/structure-law-text', async (req, res) => {
     }
 
     let detectedCategory = 'جمارك';
-    const lower = (normalizedText + ' ' + (fileName || '')).toLowerCase();
-    if (
-      lower.includes('ضريبة دخل') ||
-      lower.includes('ضريبة الدخل') ||
-      lower.includes('الدخل الخاضع')
-    ) {
+    const lower = (normalizedText.slice(0, 12000) + ' ' + (fileName || '')).toLowerCase();
+    if (lower.includes('ضريبة دخل') || lower.includes('ضريبة الدخل') || lower.includes('الدخل الخاضع')) {
       detectedCategory = 'ضريبة دخل';
-    } else if (
-      lower.includes('قيمة مضافة') ||
-      lower.includes('القيمة المضافة') ||
-      lower.includes('فواتير ضريبية')
-    ) {
+    } else if (lower.includes('قيمة مضافة') || lower.includes('القيمة المضافة') || lower.includes('فواتير ضريبية')) {
       detectedCategory = 'ضريبة القيمة المضافة';
-    } else if (
-      lower.includes('رسوم') ||
-      lower.includes('طوابع') ||
-      lower.includes('مكوس')
-    ) {
+    } else if (lower.includes('رسوم') || lower.includes('طوابع') || lower.includes('مكوس')) {
       detectedCategory = 'رسوم ومكوس';
     }
 
-    // 2. Fast AI refinement with Gemini (restructures articles, repairs reversed/detached Arabic text)
+    let detectedSummary = `تشريع قانوني مستخرج من وثيقة "${detectedTitle}".`;
+
     try {
       const ai = getGemini();
-      const sampleText = normalizedText.slice(0, 35000);
-      const prompt = `أنت مستشار قانوني وتشريعي فلسطيني رفيع المستوى، متخصص في استخراج وتنظيم وتدقيق نصوص القوانين والقرارات الرسمية.
-بناءً على هذا النص المستخرج من ملف قانوني باسم "${cleanTitle}":
-
-تنبيه حاسم: النصوص المستخرجة قد تحتوي على كلمات أو أحرف معكوسة أو مفككة أو أخطاء في اتجاه النص ناتجة عن برامج استخراج ملفات PDF.
-يجب عليك بدقة فائقة:
-1. تصحيح أي أحرف أو كلمات معكوسة أو مفككة فوراً وإعادتها إلى الكتابة العربية الطبيعية المتصلة والسليمة مئة بالمئة.
-2. استخراج الاسم الرسمي الدقيق للقانون أو القرار.
-3. تصنيف القانون بدقة.
-4. إعادة صياغة وترتيب نصوص كافة المواد والفقرات القانونية مادة بمادة وبنداً ببند (مثال: "المادة (1): ... \\nالمادة (2): ...")، مع إزالة الترويسات وأرقام الصفحات المتكررة.
-
-المطلوب إخراج كائن JSON فقط بهذه الخصائص:
-1. title: العنوان الرسمي الكامل للقانون أو القرار.
-2. category: التصنيف التشريعي الأنسب ("جمارك"، "ضريبة دخل"، "ضريبة القيمة المضافة"، "رسوم ومكوس").
-3. summary: ملخص تشريعي موجز وواضح (2-3 أسطر).
-4. content: النص القانوني الكامل المنقح والمرتب بدقة تشريعية شاملة مادة بمادة وبنداً ببند.
+      const sampleText = normalizedText.slice(0, 12000);
+      const prompt = `بناءً على هذا النص المستخرج من ملف "${cleanTitle}"، حدد فقط كائن JSON يحتوي على:
+1. title: العنوان الدقيق للوثيقة أو القانون.
+2. category: التصنيف الأنسب ("جمارك" أو "ضريبة دخل" أو "ضريبة القيمة المضافة" أو "رسوم ومكوس").
+3. summary: وصف موجز في سطرين.
 
 نص الوثيقة:
 """
 ${sampleText}
 """`;
 
-      const modelsToTry = [
-        'gemini-3.8-flash',
-        'gemini-flash-latest',
-        'gemini-3.1-flash-lite',
-        'gemini-2.5-flash',
-      ];
-
-      for (const model of modelsToTry) {
-        let retryCount = 0;
-        let response = null;
-
-        while (retryCount < 2) {
-          try {
-            response = await ai.models.generateContent({
-              model,
-              contents: prompt,
-              config: {
-                systemInstruction:
-                  'أنت مستشار قانوني وتشريعي فلسطيني رفيع المستوى، مطلوب منك تنظيم واستخراج نصوص كافة المواد والقرارات بالكامل حرفياً دون أي اختصار.',
-                maxOutputTokens: 32768,
-                temperature: 0.1,
-                responseMimeType: 'application/json',
-                responseSchema: {
-                  type: Type.OBJECT,
-                  properties: {
-                    title: { type: Type.STRING },
-                    category: { type: Type.STRING },
-                    summary: { type: Type.STRING },
-                    content: { type: Type.STRING },
-                  },
-                  required: ['title', 'category', 'content'],
-                },
+      for (const model of ['gemini-3.1-flash-lite', 'gemini-4-hydrogen']) {
+        try {
+          const response = await ai.models.generateContent({
+            model,
+            contents: prompt,
+            config: {
+              thinkingConfig: {
+                thinkingLevel: model === 'gemini-4-hydrogen' ? ThinkingLevel.LOW : ThinkingLevel.MINIMAL,
               },
-            });
-            break;
-          } catch (modelErr: any) {
-            const isUnavailable =
-              modelErr?.status === 503 ||
-              modelErr?.message?.includes('503') ||
-              modelErr?.message?.includes('UNAVAILABLE') ||
-              modelErr?.message?.includes('high demand');
+              responseMimeType: 'application/json',
+              responseSchema: {
+                type: Type.OBJECT,
+                properties: {
+                  title: { type: Type.STRING },
+                  category: { type: Type.STRING },
+                  summary: { type: Type.STRING },
+                },
+                required: ['title', 'category'],
+              },
+            },
+          });
 
-            if (isUnavailable && retryCount === 0) {
-              await new Promise((r) => setTimeout(r, 400));
-              retryCount++;
-              continue;
-            }
+          if (response?.text) {
+            const parsed = JSON.parse(response.text);
+            if (parsed.title) detectedTitle = String(parsed.title).trim();
+            if (parsed.category) detectedCategory = String(parsed.category).trim();
+            if (parsed.summary) detectedSummary = String(parsed.summary).trim();
             break;
           }
-        }
-
-        if (response?.text) {
-          const parsed = extractLegalDocumentFromModelOutput(response.text, detectedTitle, detectedCategory);
-          if (parsed && parsed.content && parsed.content.length > 20) {
-            // Keep full normalized text if parsed content is truncated
-            const finalCleaned = normalizedText.length > parsed.content.length + 50
-              ? normalizedText
-              : normalizeAndFixArabicText(parsed.content);
-
-            return res.json({
-              title: (parsed.title || detectedTitle).trim(),
-              category: (parsed.category || detectedCategory).trim(),
-              summary: (parsed.summary || `تم استخراج وتصنيف نصوص ${detectedTitle} بنجاح.`).trim(),
-              content: finalCleaned,
-            });
-          }
-        }
+        } catch {}
       }
     } catch (aiErr: any) {
-      console.log('[AI-Structure] Note: using heuristic fallback', aiErr);
+      console.log('[AI-Structure] Note: using heuristic metadata:', aiErr?.message || aiErr);
     }
 
+    // ALWAYS return normalizedText verbatim without AI rewriting or truncation
     return res.json({
       title: detectedTitle,
       category: detectedCategory,
-      summary: `تم استخراج وتصنيف نصوص ${detectedTitle} بنجاح.`,
+      summary: detectedSummary,
       content: normalizedText,
     });
   } catch (err: any) {
@@ -5053,6 +5110,13 @@ ${sampleText}
 // Server-side normalization & duplicate checker for laws
 function isDuplicateLawServer(candidate: { title?: string; sourceFileName?: string; content?: string }): StoredLaw | undefined {
   if (!candidate || (!candidate.title && !candidate.sourceFileName && !candidate.content)) return undefined;
+
+  const GENERIC_TITLES = new Set([
+    'تشريع قانوني جديد',
+    'تشريع قانوني رسمي',
+    'تشريع فلسطيني',
+    'تشريع جديد',
+  ]);
 
   const norm = (s?: string) =>
     (s || '')
@@ -5068,11 +5132,13 @@ function isDuplicateLawServer(candidate: { title?: string; sourceFileName?: stri
       .trim()
       .replace(/\s+/g, ' ');
 
-  const candTitle = norm(candidate.title);
+  const rawCandTitle = (candidate.title || '').trim();
+  const candTitle = GENERIC_TITLES.has(rawCandTitle) ? '' : norm(rawCandTitle);
   const candFileName = norm(candidate.sourceFileName);
 
   return db.laws.find((law) => {
-    const lawTitle = norm(law.title);
+    const rawLawTitle = (law.title || '').trim();
+    const lawTitle = GENERIC_TITLES.has(rawLawTitle) ? '' : norm(rawLawTitle);
     const lawFileName = norm(law.sourceFileName);
 
     if (candFileName && lawFileName && candFileName.length >= 3 && candFileName === lawFileName) return true;
@@ -5204,8 +5270,9 @@ app.post('/api/laws/batch', async (req, res) => {
     saveDB('laws');
 
     // CRITICAL FOR VERCEL & CLOUD RUN: Explicitly await Firestore persistence before returning response
+    let firestoreOkCount = 0;
     try {
-      await Promise.all(
+      const results = await Promise.all(
         createdLaws.map((lawItem) =>
           saveLawToFirestore(lawItem).catch((err) => {
             console.error(`[Firestore] Error saving batch law ${lawItem.id}:`, err);
@@ -5213,6 +5280,7 @@ app.post('/api/laws/batch', async (req, res) => {
           })
         )
       );
+      firestoreOkCount = results.filter(Boolean).length;
     } catch (firestoreErr) {
       console.error('[Firestore] Batch laws commit error:', firestoreErr);
     }
@@ -5220,6 +5288,7 @@ app.post('/api/laws/batch', async (req, res) => {
     res.status(201).json({
       message: `تمت إضافة وتحديث ${createdLaws.length} تشريعات في قاعدة المعرفة بنجاح`,
       laws: createdLaws,
+      cloudSavedCount: firestoreOkCount,
       errors: errors.length > 0 ? errors : undefined,
     });
   } catch (err: any) {
@@ -5299,7 +5368,7 @@ app.post('/api/admin/users/wipe-all', async (req, res) => {
 
 // Create new law
 app.post('/api/laws', async (req, res) => {
-  const { title, category, content, sourceFileName, sourceFileSize, pageCount } = req.body;
+  const { id, title, category, content, sourceFileName, sourceFileSize, pageCount } = req.body;
   if (!title || !category || !content) {
     return res.status(400).json({ error: 'جميع الحقول مطلوبة (عنوان القانون، التصنيف، نص المواد)' });
   }
@@ -5323,13 +5392,13 @@ app.post('/api/laws', async (req, res) => {
     
     cachedIndexedChunks = null;
     saveDB('laws');
-    saveLawToFirestore(dup).catch(e => console.error('Firestore save error:', e));
+    await saveLawToFirestore(dup).catch(e => console.error('Firestore save error:', e));
 
     return res.status(200).json({ message: 'تم تحديث القانون في قاعدة المعرفة بنجاح', law: dup });
   }
 
   const newLaw: StoredLaw = {
-    id: 'law-' + Date.now(),
+    id: (id && String(id).trim()) || ('law-' + Date.now() + '-' + Math.random().toString(36).substring(2, 6)),
     title: String(title).trim(),
     category: category,
     content: String(content).trim(),
@@ -5343,7 +5412,7 @@ app.post('/api/laws', async (req, res) => {
   db.laws.unshift(newLaw);
   cachedIndexedChunks = null;
   saveDB('laws');
-  saveLawToFirestore(newLaw).catch(e => console.error('Firestore save error:', e));
+  await saveLawToFirestore(newLaw).catch(e => console.error('Firestore save error:', e));
 
   res.status(201).json({ message: 'تمت إضافة القانون بنجاح', law: newLaw });
 });
@@ -5484,6 +5553,7 @@ app.get('/api/law-requests', async (req, res) => {
 app.post('/api/law-requests', async (req, res) => {
   try {
     const {
+      id,
       title,
       category,
       content,
@@ -5505,7 +5575,7 @@ app.post('/api/law-requests', async (req, res) => {
     }
 
     const newRequest: StoredLawRequest = {
-      id: 'req-' + Date.now() + '-' + Math.random().toString(36).substring(2, 6),
+      id: (id && String(id).trim()) || ('req-' + Date.now() + '-' + Math.random().toString(36).substring(2, 6)),
       title: String(title).trim(),
       category: category ? String(category).trim() : 'جمارك',
       content: String(content).trim(),
@@ -5529,8 +5599,7 @@ app.post('/api/law-requests', async (req, res) => {
     db.lawRequests.unshift(newRequest);
     saveDB();
 
-    // Async save to Firestore
-    saveLawRequestToFirestore(newRequest).catch((e) =>
+    await saveLawRequestToFirestore(newRequest).catch((e) =>
       console.error('Firestore save law request error:', e)
     );
 
@@ -6167,18 +6236,9 @@ ${prioritizedContext ? `\n<retrieved_knowledge_base>\n${prioritizedContext}\n</r
     const ai = getGemini();
     const candidateConfigs = [
       {
-        model: 'gemini-3.8-flash',
+        model: 'gemini-4-hydrogen',
         config: {
           systemInstruction,
-          temperature: 0.0,
-        },
-        timeoutMs: 15000,
-      },
-      {
-        model: 'gemini-flash-latest',
-        config: {
-          systemInstruction,
-          temperature: 0.0,
         },
         timeoutMs: 15000,
       },
@@ -6186,15 +6246,6 @@ ${prioritizedContext ? `\n<retrieved_knowledge_base>\n${prioritizedContext}\n</r
         model: 'gemini-3.1-flash-lite',
         config: {
           systemInstruction,
-          temperature: 0.0,
-        },
-        timeoutMs: 15000,
-      },
-      {
-        model: 'gemini-2.5-flash',
-        config: {
-          systemInstruction,
-          temperature: 0.0,
         },
         timeoutMs: 15000,
       },

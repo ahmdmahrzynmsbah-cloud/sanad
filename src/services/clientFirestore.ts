@@ -95,25 +95,141 @@ function cleanDataForFirestore(obj: any): any {
   return clean;
 }
 
+const CLIENT_MAX_FIRESTORE_TEXT_BYTES = 600_000;
+
+function getClientUtf8ByteLength(str: string): number {
+  let bytes = 0;
+  for (let i = 0; i < str.length; i++) {
+    const code = str.charCodeAt(i);
+    if (code <= 0x7f) bytes += 1;
+    else if (code <= 0x7ff) bytes += 2;
+    else if (code >= 0xd800 && code <= 0xdbff) {
+      bytes += 4;
+      i++;
+    } else bytes += 3;
+  }
+  return bytes;
+}
+
+function splitClientTextByUtf8Bytes(
+  text: string,
+  maxBytes: number = CLIENT_MAX_FIRESTORE_TEXT_BYTES
+): string[] {
+  if (!text) return [''];
+  if (getClientUtf8ByteLength(text) <= maxBytes) return [text];
+
+  const chunks: string[] = [];
+  let startIdx = 0;
+  let currentBytes = 0;
+
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    let charBytes = 3;
+    let step = 1;
+    if (code <= 0x7f) charBytes = 1;
+    else if (code <= 0x7ff) charBytes = 2;
+    else if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
+      charBytes = 4;
+      step = 2;
+    }
+
+    if (currentBytes + charBytes > maxBytes && i > startIdx) {
+      chunks.push(text.slice(startIdx, i));
+      startIdx = i;
+      currentBytes = 0;
+    }
+
+    currentBytes += charBytes;
+    if (step === 2) i++;
+  }
+
+  if (startIdx < text.length) {
+    chunks.push(text.slice(startIdx));
+  }
+
+  return chunks;
+}
+
+async function deleteClientChunksForParent(db: any, parentId: string): Promise<void> {
+  try {
+    const chunksCol = collection(db, 'law_chunks');
+    const q = query(chunksCol, where('lawId', '==', parentId));
+    const snap = await getDocs(q);
+    if (!snap.empty) {
+      await Promise.all(snap.docs.map((d) => deleteDoc(d.ref).catch(() => {})));
+    }
+  } catch {}
+}
+
+async function fetchClientChunksForParent(db: any, parentId: string): Promise<string> {
+  try {
+    const chunksCol = collection(db, 'law_chunks');
+    const q = query(chunksCol, where('lawId', '==', parentId));
+    const snap = await getDocs(q);
+    if (snap.empty) return '';
+    const parts: Array<{ index: number; text: string }> = [];
+    snap.forEach((d) => {
+      const cData = d.data();
+      parts.push({
+        index: typeof cData.index === 'number' ? cData.index : 0,
+        text: String(cData.text || ''),
+      });
+    });
+    parts.sort((a, b) => a.index - b.index);
+    return parts.map((p) => p.text).join('');
+  } catch (err) {
+    handleClientFirestoreError(`fetchClientChunksForParent ${parentId}`, err);
+    return '';
+  }
+}
+
+async function writeClientChunksForParent(db: any, parentId: string, chunks: string[]): Promise<void> {
+  for (let i = 0; i < chunks.length; i += 4) {
+    const batch = chunks.slice(i, i + 4);
+    await Promise.all(
+      batch.map((text, offset) => {
+        const idx = i + offset;
+        const chunkRef = doc(db, 'law_chunks', `${parentId}__chunk__${idx}`);
+        return setDoc(chunkRef, {
+          lawId: parentId,
+          index: idx,
+          text,
+        });
+      })
+    );
+  }
+}
+
 /**
  * Direct client-side Firestore fallback to save a law when serverless function is unreachable or fails.
  */
 export async function directSaveLawToFirestore(law: Law): Promise<boolean> {
   const db = getClientDb();
   if (!db) {
-    console.warn('[Client Firestore] DB instance unavailable, saving to local fallback.');
-    return true; // Don't block application if local storage handles it
+    console.warn('[Client Firestore] DB instance unavailable.');
+    return false;
   }
 
   try {
     const lawId = law.id || ('law-' + Date.now() + '-' + Math.random().toString(36).substring(2, 6));
+    const rawContent = (law.content || '').trim();
+    const chunks = splitClientTextByUtf8Bytes(rawContent, CLIENT_MAX_FIRESTORE_TEXT_BYTES);
+    const isChunked = chunks.length > 1;
+
+    await deleteClientChunksForParent(db, lawId);
+    if (isChunked) {
+      await writeClientChunksForParent(db, lawId, chunks);
+    }
+
     const lawDoc = doc(db, 'laws', lawId);
-    
     const payload = cleanDataForFirestore({
       id: lawId,
       title: (law.title || '').trim(),
       category: (law.category && law.category !== '__add_new__') ? law.category.trim() : 'جمارك',
-      content: (law.content || '').trim(),
+      content: isChunked ? '' : rawContent,
+      isChunked,
+      chunkCount: isChunked ? chunks.length : 0,
+      totalChars: rawContent.length,
       sourceFileName: law.sourceFileName ? String(law.sourceFileName).trim() : null,
       sourceFileSize: law.sourceFileSize ? String(law.sourceFileSize).trim() : null,
       pageCount: typeof law.pageCount === 'number' ? law.pageCount : (law.pageCount ? Number(law.pageCount) : 1),
@@ -122,7 +238,7 @@ export async function directSaveLawToFirestore(law: Law): Promise<boolean> {
     });
 
     await setDoc(lawDoc, payload, { merge: true });
-    console.log(`[Client Firestore] Successfully saved law directly: ${lawId}`);
+    console.log(`[Client Firestore] Successfully saved law directly: ${lawId} (chunks: ${chunks.length})`);
     return true;
   } catch (err) {
     handleClientFirestoreError(`directSaveLawToFirestore ${law.id}`, err);
@@ -131,12 +247,15 @@ export async function directSaveLawToFirestore(law: Law): Promise<boolean> {
 }
 
 /**
- * Direct client-side batch save to Firestore.
+ * Direct client-side batch save to Firestore. Reports actual cloud write outcomes honestly.
  */
 export async function directSaveLawsBatchToFirestore(laws: Law[]): Promise<{ success: Law[]; failedCount: number }> {
   if (!laws || laws.length === 0) return { success: [], failedCount: 0 };
   const db = getClientDb();
-  
+  if (!db) {
+    return { success: [], failedCount: laws.length };
+  }
+
   const success: Law[] = [];
   let failedCount = 0;
 
@@ -150,19 +269,10 @@ export async function directSaveLawsBatchToFirestore(laws: Law[]): Promise<{ suc
           if (ok) {
             success.push(law);
           } else {
-            // Even if network blips, count it as preserved if title/content exist
-            if (law.title && law.content) {
-              success.push(law);
-            } else {
-              failedCount++;
-            }
-          }
-        } catch {
-          if (law.title && law.content) {
-            success.push(law);
-          } else {
             failedCount++;
           }
+        } catch {
+          failedCount++;
         }
       })
     );
@@ -171,14 +281,59 @@ export async function directSaveLawsBatchToFirestore(laws: Law[]): Promise<{ suc
   return { success, failedCount };
 }
 
-import { BUNDLED_PALESTINE_LAWS } from '../data/bundledLaws';
+/**
+ * Fetch a single law by ID (or title fallback) directly from Firestore, reassembling chunks if needed.
+ */
+export async function directFetchLawByIdFromFirestore(lawId: string): Promise<Law | null> {
+  const db = getClientDb();
+  if (!db || !lawId) return null;
+
+  try {
+    const ref = doc(db, 'laws', lawId);
+    const snap = await getDoc(ref);
+    let docId = lawId;
+    let data: any = snap.exists() ? snap.data() : null;
+
+    if (!data) {
+      const col = collection(db, 'laws');
+      const q = query(col, where('id', '==', lawId));
+      const qSnap = await getDocs(q);
+      if (!qSnap.empty) {
+        docId = qSnap.docs[0].id;
+        data = qSnap.docs[0].data();
+      }
+    }
+
+    if (!data || !data.title) return null;
+
+    let content = data.content || '';
+    if (data.isChunked && !content) {
+      content = await fetchClientChunksForParent(db, data.id || docId);
+    }
+
+    return {
+      id: data.id || docId,
+      title: data.title || '',
+      category: data.category || 'جمارك',
+      content,
+      sourceFileName: data.sourceFileName || undefined,
+      sourceFileSize: data.sourceFileSize || undefined,
+      pageCount: data.pageCount || undefined,
+      createdAt: data.createdAt || new Date().toISOString(),
+      updatedAt: data.updatedAt || new Date().toISOString(),
+    };
+  } catch (err) {
+    handleClientFirestoreError(`directFetchLawByIdFromFirestore ${lawId}`, err);
+    return null;
+  }
+}
 
 /**
- * Direct client-side fetch from Firestore as fallback, guaranteed with bundled laws.
+ * Direct client-side fetch from Firestore as fallback.
  */
 export async function directFetchLawsFromFirestore(): Promise<Law[]> {
   const db = getClientDb();
-  let firestoreItems: Law[] = [];
+  const firestoreItems: Law[] = [];
 
   if (db) {
     try {
@@ -186,10 +341,11 @@ export async function directFetchLawsFromFirestore(): Promise<Law[]> {
       const q = query(col, limit(100));
       const snapshot = await getDocs(q);
       if (!snapshot.empty) {
+        const chunkedIndices: number[] = [];
         snapshot.forEach((d) => {
           const data = d.data();
-          if (data.title && (data.content || data.summary)) {
-            firestoreItems.push({
+          if (data.title && (data.content || data.isChunked || data.summary)) {
+            const idx = firestoreItems.push({
               id: data.id || d.id,
               title: data.title || '',
               category: data.category || 'جمارك',
@@ -199,9 +355,23 @@ export async function directFetchLawsFromFirestore(): Promise<Law[]> {
               pageCount: data.pageCount || undefined,
               createdAt: data.createdAt || new Date().toISOString(),
               updatedAt: data.updatedAt || new Date().toISOString(),
-            });
+            }) - 1;
+            if (data.isChunked && !data.content) {
+              chunkedIndices.push(idx);
+            }
           }
         });
+
+        if (chunkedIndices.length > 0) {
+          await Promise.all(
+            chunkedIndices.map(async (idx) => {
+              const assembled = await fetchClientChunksForParent(db, firestoreItems[idx].id);
+              if (assembled) {
+                firestoreItems[idx].content = assembled;
+              }
+            })
+          );
+        }
       }
     } catch (err) {
       handleClientFirestoreError('directFetchLawsFromFirestore', err);
@@ -309,10 +479,12 @@ export async function directFetchLawsPaginatedFromFirestore(options: {
     const q = query(col, ...constraints);
     const snapshot = await getDocs(q);
     const items: Law[] = [];
+    const chunkedIndices: number[] = [];
+
     snapshot.forEach((d) => {
       const data = d.data();
-      if (data.title && (data.content || data.summary)) {
-        items.push({
+      if (data.title && (data.content || data.isChunked || data.summary)) {
+        const idx = items.push({
           id: data.id || d.id,
           title: data.title || '',
           category: data.category || 'جمارك',
@@ -322,9 +494,23 @@ export async function directFetchLawsPaginatedFromFirestore(options: {
           pageCount: data.pageCount || undefined,
           createdAt: data.createdAt || new Date().toISOString(),
           updatedAt: data.updatedAt || new Date().toISOString(),
-        });
+        }) - 1;
+        if (data.isChunked && !data.content) {
+          chunkedIndices.push(idx);
+        }
       }
     });
+
+    if (chunkedIndices.length > 0) {
+      await Promise.all(
+        chunkedIndices.map(async (idx) => {
+          const assembled = await fetchClientChunksForParent(db, items[idx].id);
+          if (assembled) {
+            items[idx].content = assembled;
+          }
+        })
+      );
+    }
 
     const newLastDoc = snapshot.docs.length > 0 ? snapshot.docs[snapshot.docs.length - 1] : null;
     const hasMore = snapshot.docs.length >= pageSize;
@@ -373,6 +559,7 @@ export async function directDeleteLawFromFirestore(lawId: string, lawTitle?: str
   try {
     const lawDoc = doc(db, 'laws', lawId);
     await deleteDoc(lawDoc);
+    await deleteClientChunksForParent(db, lawId);
     console.log(`[Client Firestore] Successfully deleted law directly: ${lawId}`);
   } catch (err) {
     handleClientFirestoreError(`directDeleteLawFromFirestore ${lawId}`, err);
@@ -424,6 +611,13 @@ export async function directWipeAllLawsFromFirestore(): Promise<boolean> {
     if (!snap.empty) {
       await Promise.all(snap.docs.map((d) => deleteDoc(d.ref)));
     }
+    try {
+      const chunksCol = collection(db, 'law_chunks');
+      const chunkSnap = await getDocs(chunksCol);
+      if (!chunkSnap.empty) {
+        await Promise.all(chunkSnap.docs.map((d) => deleteDoc(d.ref).catch(() => {})));
+      }
+    } catch {}
     console.log('[Client Firestore] Successfully wiped all laws from Firestore.');
     return true;
   } catch (err) {
@@ -1885,9 +2079,11 @@ export async function directFetchLawRequestsFromFirestore(): Promise<LawRequest[
     if (snapshot.empty) return [];
 
     const items: LawRequest[] = [];
+    const chunkedIndices: number[] = [];
+
     snapshot.forEach((d) => {
       const data = d.data();
-      items.push({
+      const idx = items.push({
         id: data.id || d.id,
         title: data.title || '',
         category: data.category || 'جمارك',
@@ -1906,8 +2102,23 @@ export async function directFetchLawRequestsFromFirestore(): Promise<LawRequest[
         updatedAt: data.updatedAt || data.createdAt || new Date().toISOString(),
         reviewedAt: data.reviewedAt || undefined,
         reviewedBy: data.reviewedBy || undefined,
-      });
+      }) - 1;
+      if (data.isChunked && !data.content) {
+        chunkedIndices.push(idx);
+      }
     });
+
+    if (chunkedIndices.length > 0) {
+      await Promise.all(
+        chunkedIndices.map(async (idx) => {
+          const assembled = await fetchClientChunksForParent(db, items[idx].id);
+          if (assembled) {
+            items[idx].content = assembled;
+          }
+        })
+      );
+    }
+
     return items;
   } catch (err) {
     handleClientFirestoreError('directFetchLawRequestsFromFirestore', err);
@@ -1948,9 +2159,11 @@ export async function directFetchLawRequestsPaginatedFromFirestore(options: {
     const q = query(col, ...constraints);
     const snapshot = await getDocs(q);
     const items: LawRequest[] = [];
+    const chunkedIndices: number[] = [];
+
     snapshot.forEach((d) => {
       const data = d.data();
-      items.push({
+      const idx = items.push({
         id: data.id || d.id,
         title: data.title || '',
         category: data.category || 'جمارك',
@@ -1969,8 +2182,23 @@ export async function directFetchLawRequestsPaginatedFromFirestore(options: {
         updatedAt: data.updatedAt || data.createdAt || new Date().toISOString(),
         reviewedAt: data.reviewedAt || undefined,
         reviewedBy: data.reviewedBy || undefined,
-      });
+      }) - 1;
+      if (data.isChunked && !data.content) {
+        chunkedIndices.push(idx);
+      }
     });
+
+    if (chunkedIndices.length > 0) {
+      await Promise.all(
+        chunkedIndices.map(async (idx) => {
+          const assembled = await fetchClientChunksForParent(db, items[idx].id);
+          if (assembled) {
+            items[idx].content = assembled;
+          }
+        })
+      );
+    }
+
     const newLastDoc = snapshot.docs.length > 0 ? snapshot.docs[snapshot.docs.length - 1] : null;
     const hasMore = snapshot.docs.length >= pageSize;
     return { items, lastDoc: newLastDoc, hasMore };
@@ -1981,19 +2209,31 @@ export async function directFetchLawRequestsPaginatedFromFirestore(options: {
 }
 
 /**
- * Direct save law request to Firestore
+ * Direct save law request to Firestore (with UTF-8 chunking for >1 MiB requests)
  */
 export async function directSaveLawRequestToFirestore(request: LawRequest): Promise<boolean> {
   const db = getClientDb();
   if (!db) return false;
 
   try {
+    const rawContent = String(request.content || '');
+    const chunks = splitClientTextByUtf8Bytes(rawContent, CLIENT_MAX_FIRESTORE_TEXT_BYTES);
+    const isChunked = chunks.length > 1;
+
+    await deleteClientChunksForParent(db, request.id);
+    if (isChunked) {
+      await writeClientChunksForParent(db, request.id, chunks);
+    }
+
     const docRef = doc(db, 'law_requests', request.id);
     await setDoc(docRef, {
       id: request.id,
       title: request.title,
       category: request.category || 'جمارك',
-      content: request.content || '',
+      content: isChunked ? '' : rawContent,
+      isChunked,
+      chunkCount: isChunked ? chunks.length : 0,
+      totalChars: rawContent.length,
       description: request.description || '',
       sourceFileName: request.sourceFileName || null,
       sourceFileSize: request.sourceFileSize || null,
@@ -2057,6 +2297,7 @@ export async function directDeleteLawRequestFromFirestore(requestId: string): Pr
   try {
     const docRef = doc(db, 'law_requests', requestId);
     await deleteDoc(docRef).catch(() => {});
+    await deleteClientChunksForParent(db, requestId);
     try {
       const col = collection(db, 'law_requests');
       const q = query(col, where('id', '==', requestId));

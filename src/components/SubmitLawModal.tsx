@@ -263,8 +263,8 @@ export const SubmitLawModal: React.FC<SubmitLawModalProps> = ({
     setSelectedFile(file);
     setIsParsingFile(true);
     setFeedback(null);
-    let maxProgress = 15;
-    setParsingProgress({ currentPage: 0, totalPages: 1, percent: 15, statusText: 'جاري فتح وقراءة محتوى الملف واستخراج نصوصه الكاملة...' });
+    let maxProgress = 10;
+    setParsingProgress({ currentPage: 0, totalPages: 1, percent: 10, statusText: 'جاري فتح وقراءة محتوى الملف واستخراج نصوصه الكاملة...' });
 
     try {
       const result = await extractTextFromAnyDocument(file, (prog) => {
@@ -337,6 +337,7 @@ export const SubmitLawModal: React.FC<SubmitLawModalProps> = ({
       }
 
       setLawTitle(fallbackTitle);
+      setLawContent('');
       setFileMeta({
         fileName: file.name,
         fileSizeFormatted: formatBytes(file.size),
@@ -344,7 +345,7 @@ export const SubmitLawModal: React.FC<SubmitLawModalProps> = ({
       });
       setFeedback({
         type: 'error',
-        message: 'تعذر الاستخراج التلقائي الكامل للنصوص. يمكنك كتابة أو لصق مواد القانون يدوياً.',
+        message: (err && err.message) ? `${err.message} يمكنك أيضاً كتابة أو لصق مواد القانون يدوياً.` : 'تعذر الاستخراج التلقائي الكامل للنصوص. يمكنك كتابة أو لصق مواد القانون يدوياً.',
       });
     } finally {
       setIsParsingFile(false);

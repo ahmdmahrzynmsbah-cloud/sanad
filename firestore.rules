@@ -10,6 +10,9 @@ service cloud.firestore {
     match /laws/{lawId} {
       allow read, write: if true;
     }
+    match /law_chunks/{chunkId} {
+      allow read, write: if true;
+    }
     
     // Legal categories
     match /legal_categories/{categoryId} {

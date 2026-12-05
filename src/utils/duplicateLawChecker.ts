@@ -60,16 +60,27 @@ export function findDuplicateLaw(
     return { isDuplicate: false };
   }
 
+  const GENERIC_TITLES = new Set([
+    'تشريع قانوني جديد',
+    'تشريع قانوني رسمي',
+    'تشريع فلسطيني',
+    'تشريع جديد',
+  ]);
+
   const rawFileNameLower = candidate.fileName ? candidate.fileName.trim().toLowerCase() : '';
-  const rawTitleLower = candidate.title ? candidate.title.trim().toLowerCase() : '';
+  const rawTitleTrimmed = candidate.title ? candidate.title.trim() : '';
+  const isCandidateGenericTitle = GENERIC_TITLES.has(rawTitleTrimmed);
+  const rawTitleLower = (!isCandidateGenericTitle && rawTitleTrimmed) ? rawTitleTrimmed.toLowerCase() : '';
   const normCandidateFileName = candidate.fileName ? normalizeLegalText(candidate.fileName) : '';
-  const normCandidateTitle = candidate.title ? normalizeLegalText(candidate.title) : '';
+  const normCandidateTitle = (!isCandidateGenericTitle && rawTitleTrimmed) ? normalizeLegalText(rawTitleTrimmed) : '';
 
   for (const law of existingLaws) {
     const lawFileNameLower = law.sourceFileName ? law.sourceFileName.trim().toLowerCase() : '';
-    const lawTitleLower = law.title ? law.title.trim().toLowerCase() : '';
+    const lawTitleTrimmed = law.title ? law.title.trim() : '';
+    const isLawGenericTitle = GENERIC_TITLES.has(lawTitleTrimmed);
+    const lawTitleLower = (!isLawGenericTitle && lawTitleTrimmed) ? lawTitleTrimmed.toLowerCase() : '';
     const normLawFileName = law.sourceFileName ? normalizeLegalText(law.sourceFileName) : '';
-    const normLawTitle = normalizeLegalText(law.title);
+    const normLawTitle = (!isLawGenericTitle && lawTitleTrimmed) ? normalizeLegalText(lawTitleTrimmed) : '';
 
     // 1. Exact raw filename match
     if (rawFileNameLower && lawFileNameLower && rawFileNameLower === lawFileNameLower) {
@@ -140,12 +151,17 @@ export function findDuplicateLaw(
     if (
       candidate.content &&
       law.content &&
-      candidate.content.length > 150 &&
-      law.content.length > 150
+      candidate.content.length > 250 &&
+      law.content.length > 250
     ) {
-      const sampleCand = normalizeLegalText(candidate.content.substring(0, 800));
-      const sampleLaw = normalizeLegalText(law.content.substring(0, 800));
-      if (sampleCand.length > 50 && sampleCand === sampleLaw) {
+      const sampleCand = normalizeLegalText(candidate.content);
+      const sampleLaw = normalizeLegalText(law.content);
+      if (
+        sampleCand.length > 150 &&
+        sampleCand.length === sampleLaw.length &&
+        sampleCand.substring(0, 1000) === sampleLaw.substring(0, 1000) &&
+        sampleCand.slice(-500) === sampleLaw.slice(-500)
+      ) {
         return {
           isDuplicate: true,
           matchedLaw: law,

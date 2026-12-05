@@ -120,8 +120,8 @@ export function reverseArabicWords(text: string): string {
         if (line.includes(w)) lineNormalHits++;
       }
 
-      // If line is clearly normal, do NOT reverse
-      if (lineNormalHits > lineReversedHits) {
+      // If line has any normal Arabic indicators or more normal than reversed, do NOT reverse
+      if (lineNormalHits > 0 && lineNormalHits >= lineReversedHits) {
         return line;
       }
 
@@ -131,8 +131,8 @@ export function reverseArabicWords(text: string): string {
           /[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]+|\d+|[a-zA-Z]+|[^\s\w\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF]+|\s+/g
         ) || [line];
 
-      // If the line has reversed indicators or text is predominantly reversed
-      if (lineReversedHits > 0 || isArabicTextReversed(line)) {
+      // Reverse only if line clearly has multiple reversed tokens or document-wide reversal without normal hits
+      if (lineReversedHits >= 2 || (lineReversedHits >= 1 && lineNormalHits === 0)) {
         // Reverse token sequence to restore RTL reading order, flipping brackets
         const reversedTokens = [...tokens].reverse();
         return reversedTokens
@@ -241,38 +241,110 @@ export function isMojibakeText(text: string): boolean {
   if (sample.length < 15) return false;
 
   // 1. Specific AXT / PDF corrupted font signatures (from Al-Rassam, PageMaker, QuarkXPress, Palestinian gazettes)
-  const axtSignatures = sample.match(/(?:TMjQ|Qòa|hcG|bEòY|ÙYG|Yhòa|SE'G|Hhõd|gójö|gój|øjôa|eC|JQÒ|acò|Aسنتد|Aسنذ|ág|°û|¿É|âE|á«|ác|ôa|aà|ºû|øj|ÉA|ªG|âS|âC|øe|üe|TMe|TMj|Qò|Yhò|bEò|SE'|bE|Yh|Oôa|ájO|fEcG)/g);
-  if (axtSignatures && axtSignatures.length >= 2) {
+  const axtSignatures = sample.match(/(?:TMjQ|Qòa|hcG|bEòY|ÙYG|Yhòa|SE'G|Hhõd|gójö|gój|øjôa|JQÒ|acò|Aسنتد|Aسنذ|°û|¿É|âE|á«|ác|ôa|aà|ºû|øj|ÉA|ªG|âS|âC|øe|üe|TMe|TMj|Qò|Yhò|bEò|SE'|Oôa|ájO|fEcG)/g);
+  if (axtSignatures && axtSignatures.length >= 3) {
     return true;
   }
 
-  // 2. Extended Latin accented / CP1256 glyph matches
-  const mojibakeCharsMatch = sample.match(/[áâãäåæçèéêëìíîïðñòóôõöøùúûüýþÿ°µ§©«»±²³´¶·¸¹º¼½¾¿ÀÁÂÃÄÅÆÇÈÉÊËÌÍÎÏÐÑÒÓÔÕÖØÙÚÛÜÝÞßπΩ∑√∫¢]/g);
-  const mojibakeCount = mojibakeCharsMatch ? mojibakeCharsMatch.length : 0;
-  if (mojibakeCount >= 4) {
-    return true;
-  }
-
-  // 3. Ratio of Latin letters in supposedly Arabic text:
   const nonSpace = sample.replace(/\s+/g, '');
   const arabicMatch = sample.match(/[\u0600-\u06FF]/g);
   const arabicCount = arabicMatch ? arabicMatch.length : 0;
   const latinMatch = sample.match(/[a-zA-Z]/g);
   const latinCount = latinMatch ? latinMatch.length : 0;
 
-  const latinRatio = nonSpace.length > 0 ? latinCount / nonSpace.length : 0;
   const arabicRatio = nonSpace.length > 0 ? arabicCount / nonSpace.length : 0;
+  const hasRealArabicWords = /(?:^|[\s(])(من|في|على|إلى|الى|عن|أن|ان|المادة|قانون|قرار|مرسوم|نظام|تعليمات|هذا|هذه|ذلك|يكون|لا)(?=$|[\s):،.])/u.test(sample);
 
-  // In an Arabic document, if Latin characters exceed 12% and Arabic is < 65%
-  if (latinRatio > 0.12 && arabicRatio < 0.65) {
+  // If the sample contains clearly readable common Arabic words and minimal mojibake glyphs,
+  // it is valid Arabic (even if it contains English HS codes, tables, URLs, or quotes «...»).
+  // Exclude standard legal punctuation (§, ©, «, », ±, °, digits) from CP1256 accented Latin detection.
+  const mojibakeCharsMatch = sample.match(/[áâãäåæçèéêëìíîïðñòóôõöøùúûüýþÿµ¿ÀÁÂÃÄÅÆÇÈÉÊËÌÍÎÏÐÑÒÓÔÕÖØÙÚÛÜÝÞßπΩ∑√∫¢]/g);
+  const mojibakeCount = mojibakeCharsMatch ? mojibakeCharsMatch.length : 0;
+
+  if (hasRealArabicWords && arabicRatio >= 0.2 && mojibakeCount < 8) {
+    return false;
+  }
+
+  // Genuine Windows-1256 / MacArabic mojibake has many accented Latin letters and virtually no real Arabic words
+  if (mojibakeCount >= 6 && (!hasRealArabicWords || mojibakeCount > arabicCount * 0.25)) {
     return true;
   }
 
-  if (latinCount > 15 && (mojibakeCount >= 1 || (axtSignatures && axtSignatures.length >= 1))) {
+  // Corrupted PDF custom font mapping (ASCII gibberish tokens like "bE hCG" mixed with stray Latin/mojibake glyphs)
+  if (!hasRealArabicWords && arabicCount < 10 && latinCount > 25 && (mojibakeCount >= 2 || (axtSignatures && axtSignatures.length >= 1))) {
     return true;
   }
 
-  if (arabicRatio < 0.35 && (latinCount > 20 || mojibakeCount > 0)) {
+  return false;
+}
+
+/**
+ * Detects whether an Arabic PDF's extracted text layer is structurally corrupted:
+ * - Visual LTR reversed Arabic ("مهاف", "رشح", "ةلسلس", "ةداملا", "نوناق")
+ * - Words glued together without spaces ("رفصلانمنوثياب", "اهلولحينيرامتولاغشةلئمأب")
+ * - Invalid Arabic orthography (ة or ى appearing mid-word or word-start)
+ * - Fragmented single-letter glyph runs ("لأ ار ادص لإ ا")
+ * When true, PDF.js text cannot be trusted and the document must be read visually via OCR.
+ */
+export function isCorruptedArabicPdfText(text: string): boolean {
+  if (!text || typeof text !== 'string') return false;
+
+  const sample = text.slice(0, 10000).normalize('NFKC');
+  const arabicCharCount = (sample.match(/[\u0621-\u064A]/g) || []).length;
+  if (arabicCharCount < 25) return false;
+
+  // 1. In standard Arabic spelling, Taa Marbouta (ة) and Alef Maksura (ى) ONLY appear at word-end.
+  // Reversed words ("ةلسلس", "ةوطخ", "ىلع", "ىلإ") and glued words ("وطخبةوطخ", "ملعتاةلسلس")
+  // frequently put ة or ى directly before another Arabic letter.
+  const taaMarboutaMidCount = (sample.match(/\u0629[\u0621-\u064A]/g) || []).length;
+  const alefMaksuraMidCount = (sample.match(/\u0649[\u0621-\u064A]/g) || []).length;
+  const orthographicBreaks = taaMarboutaMidCount + alefMaksuraMidCount;
+
+  // 2. Glued words without spaces (Arabic words almost never exceed 14 letters without spaces)
+  const arabicTokens = sample.match(/[\u0621-\u064A]{2,}/g) || [];
+  const gluedLongTokens = arabicTokens.filter((t) => t.length >= 14).length;
+
+  // 3. Reversed common Arabic words (whole-token matches so substrings inside normal words never trigger)
+  const reversedWordRegex =
+    /(?:^|[\s،.:؛()\[\]«»"'•\-])(يف|نم|ىلع|ىلإ|ىلا|اذه|يتلا|يذلا|دعب|لبق|نيب|عم|نع|ناك|نوكت|نوكي|حرش|رشح|باتك|لصف|سرد|لاثم|لولأا|يناثلا|ةمدقم|ةلسلس|ةوطخ|مهاف|مهف|ةداملا|نوناق|رارق|نيطسلف|كلامجلا|ةبيرض|سيلجم|ءارزولا|ماكحأ|طورش|ميكحت|ةيلاملا|تاملعت)(?=$|[\s،.:؛()\[\]«»"'•\-])/gu;
+  const reversedTokenHits = (sample.match(reversedWordRegex) || []).length;
+
+  // 4. Universal valid common Arabic words (whole-token matches)
+  const normalWordRegex =
+    /(?:^|[\s،.:؛()\[\]«»"'•\-])(في|من|على|إلى|الى|عن|مع|بين|بعد|قبل|هذا|هذه|التي|الذي|أن|ان|أو|او|لا|ما|كان|تكون|يكون|كل|كما|حيث|حتى|ثم|عند|غير|منذ|وفق|خلال|بشأن|المادة|قانون|قرار|مرسوم|نظام|تعليمات|شرح|كتاب|فصل|درس|مثال|الأول|الثاني|مقدمة|سلسلة|خطوة|البيانات|البرنامج|التعليم|العمل|يمكن|يجب)(?=$|[\s،.:؛()\[\]«»"'•\-])/gu;
+  const normalWordHits = (sample.match(normalWordRegex) || []).length;
+
+  // 5. Detached single/pair-letter broken runs (e.g. "لأ ار ادص لإ ا")
+  let fragmentedLines = 0;
+  for (const line of sample.split('\n').slice(0, 80)) {
+    if (/(?:^|\s)(?:[\u0621-\u064A]{1,2}\s+){3,}[\u0621-\u064A]{1,2}(?=$|\s)/u.test(line)) {
+      fragmentedLines++;
+    }
+  }
+
+  // Trigger OCR whenever any unmistakable structural corruption signature holds:
+  if (reversedTokenHits >= 2 && reversedTokenHits > normalWordHits + 1) {
+    return true;
+  }
+
+  if (orthographicBreaks >= 2 && (normalWordHits <= 2 || orthographicBreaks >= normalWordHits * 0.35)) {
+    return true;
+  }
+
+  if (gluedLongTokens >= 2 && (normalWordHits <= 2 || gluedLongTokens >= normalWordHits * 0.5)) {
+    return true;
+  }
+
+  if (
+    arabicCharCount >= 70 &&
+    arabicTokens.length >= 6 &&
+    normalWordHits === 0 &&
+    (orthographicBreaks >= 1 || gluedLongTokens >= 1 || fragmentedLines >= 1)
+  ) {
+    return true;
+  }
+
+  if (fragmentedLines >= 3 && normalWordHits <= fragmentedLines) {
     return true;
   }
 
@@ -355,7 +427,7 @@ export function normalizeAndFixArabicText(rawText: string): string {
     ['االلتزام', 'الالتزام'], ['االستئناف', 'الاستئناف'], ['اإلجراءات', 'الإجراءات'],
     ['اإلشراف', 'الإشراف'], ['اإلدارة', 'الإدارة'], ['اإلقراض', 'الإقراض'], ['اإلخطار', 'الإخطار'],
     ['اإليداع', 'الإيداع'], ['اإلذن', 'الإذن'], ['متحصالت', 'متحصلات'], ['الرتكاب', 'لارتكاب'],
-    ['خالف', 'خلاف'], ['وتعديالته', 'وتعديلاته'], ['ملنظمة', 'لمنظمة'], ['فلسطني', 'فلسطين'],
+    ['وتعديالته', 'وتعديلاته'], ['ملنظمة', 'لمنظمة'], ['فلسطني', 'فلسطين'],
     ['وكالء', 'وكلاء'], ['عمالء', 'عملاء'], ['عمالئهم', 'عملائهم'], ['عمالئها', 'عملائها'],
     ['خالل', 'خلال'], ['سجالت', 'سجلات'], ['اآلتية', 'الآتية'], ['اآلخرين', 'الآخرين'],
     ['اآلخر', 'الآخر'], ['األحجار', 'الأحجار'], ['االحتفاظ', 'الاحتفاظ'],
@@ -371,15 +443,14 @@ export function normalizeAndFixArabicText(rawText: string): string {
     text = text.split(k).join(v);
   }
 
-  // 4.2 Fix reversed numbering and dot placement like ". أ " or ". 1 "
-  text = text.replace(/\.\s*([أ-ي])\s+/g, '$1. ');
-  text = text.replace(/(\d+)\s*\.\s+/g, '$1. ');
+  // 4.2 Fix spaced item numbering like "1 . " -> "1. " without altering Arabic sentence punctuation
+  text = text.replace(/(^|\n)\s*(\d+)\s*\.\s+/gm, '$1$2. ');
 
   // 5. Fix reversed article titles and patterns from PDF.js RTL inverted streams:
   // e.g. ")1 مادة (" or ") 10 مادة (" -> "المادة (1): "
   text = text.replace(/\)\s*(\d+)\s+مادة\s*\(/g, '\n\nالمادة ($1): ');
   text = text.replace(/\(\s*(\d+)\s+مادة\s*\)/g, '\n\nالمادة ($1): ');
-  text = text.replace(/مادة\s*\(\s*(\d+)\s*\)/g, '\n\nالمادة ($1): ');
+  text = text.replace(/(^|[\s\n])مادة\s*\(\s*(\d+)\s*\)\s*:?/g, '$1\n\nالمادة ($2): ');
 
   // Fix reversed decree header pattern: e.g. "م 2022 ) لسنة 39 قرار بقانون رقم (" -> "قرار بقانون رقم (39) لسنة 2022م"
   text = text.replace(/\s*م\s*(\d{4})\s*\)\s*لسنة\s*(\d+)\s*قرار\s*بقانون\s*رقم\s*\(/gi, 'قرار بقانون رقم ($2) لسنة $1م');

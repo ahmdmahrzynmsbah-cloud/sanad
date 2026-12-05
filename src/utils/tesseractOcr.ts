@@ -1,29 +1,16 @@
 /**
  * Tesseract.js OCR and Multi-Format Document Extraction Engine for ChatPortal
- * 
+ *
  * Supports:
- * - Scanned PDF files (page-by-page canvas rendering + Tesseract OCR)
- * - Document images (PNG, JPG, JPEG, WEBP, BMP) with Arabic + English OCR
- * - Digital PDF & Word DOCX fast text extraction
- * - Comprehensive Arabic text normalization and RTL repair
- * - Resilient server-side vision fallback if worker CDN is unreachable
+ * - Scanned & Digital PDF files (using unified digital + page-by-page Vision/Tesseract extraction)
+ * - Document images (Gemini Vision first + Tesseract.js Arabic+English fallback)
+ * - Word DOCX/DOC & Plain Text (UTF-8, UTF-16, Windows-1256)
  */
 
 import Tesseract from 'tesseract.js';
-import * as pdfjsLib from 'pdfjs-dist';
-import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import { normalizeAndFixArabicText } from './arabicText';
-import { formatBytes } from './pdfParser';
-import { extractTextFromDocx } from './documentParser';
-
-// Configure PDF.js worker safely for Browser/Vite
-if (typeof window !== 'undefined') {
-  try {
-    pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl || '/pdf.worker.min.mjs';
-  } catch {
-    pdfjsLib.GlobalWorkerOptions.workerSrc = '/pdf.worker.min.mjs';
-  }
-}
+import { formatBytes, extractTextFromPDF } from './pdfParser';
+import { extractTextFromAnyDocument } from './documentParser';
 
 export interface OcrProgressUpdate {
   statusText: string;
@@ -44,7 +31,7 @@ export interface ChatDocumentExtractionResult {
 }
 
 /**
- * Fast Base64 converter for files
+ * Fast Base64 converter for files/blobs
  */
 async function fileToBase64(file: File | Blob): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -60,9 +47,9 @@ async function fileToBase64(file: File | Blob): Promise<string> {
 }
 
 /**
- * Extract text from an image (File, Blob, or Canvas) using Tesseract.js
- * Configured with Arabic ('ara') and English ('eng') language recognition.
- * Includes a resilient fallback to server vision OCR if the local worker encounters network/CDN constraints.
+ * Extract text from an image (File, Blob, or Canvas):
+ * Tries Gemini Vision (/api/admin/parse-image) first for accurate Arabic OCR,
+ * falling back to Tesseract.js ('ara+eng') if offline/unavailable.
  */
 export async function performTesseractOcrOnImage(
   imageSource: File | Blob | HTMLCanvasElement | string,
@@ -78,43 +65,9 @@ export async function performTesseractOcrOnImage(
     }
   };
 
-  updateProgress(10, 'جاري تهيئة محرك Tesseract للتعرف الضوئي على الحروف (عربي/إنجليزي)...');
+  updateProgress(20, 'جاري قراءة واستخراج نصوص الصورة بالرؤية الذكية...');
 
-  try {
-    // Attempt Tesseract.recognize with a 25-second safeguard timeout
-    const ocrPromise = Tesseract.recognize(imageSource, 'ara+eng', {
-      logger: (m) => {
-        if (m.status === 'loading tesseract core') {
-          updateProgress(20, 'جاري تحميل نواة Tesseract OCR...');
-        } else if (m.status === 'loading language traineddata') {
-          updateProgress(35, 'جاري تحميل قواميس اللغة العربية والإنجليزية...');
-        } else if (m.status === 'initializing api') {
-          updateProgress(50, 'جاري تهيئة معالج النصوص الذكي...');
-        } else if (m.status === 'recognizing text') {
-          const p = 50 + Math.round((m.progress || 0) * 45);
-          updateProgress(p, `جاري استخراج وقراءة النصوص من المستند (${Math.round((m.progress || 0) * 100)}%)...`);
-        }
-      },
-    });
-
-    const timeoutPromise = new Promise<never>((_, reject) =>
-      setTimeout(() => reject(new Error('Tesseract OCR timeout')), 25000)
-    );
-
-    const result = await Promise.race([ocrPromise, timeoutPromise]);
-    const rawText = result.data?.text || '';
-    const cleanText = normalizeAndFixArabicText(rawText);
-
-    if (cleanText && cleanText.trim().length > 15) {
-      updateProgress(100, 'اكتمل استخراج النصوص بواسطة Tesseract بنجاح');
-      return cleanText;
-    }
-  } catch (tessErr) {
-    console.warn('[Tesseract OCR] Direct engine issue, triggering resilient vision fallback:', tessErr);
-  }
-
-  // Resilient fallback: Server-side Gemini Vision OCR
-  updateProgress(75, 'جاري التحقق واستكمال قراءة المستند بالرؤية الذكية الفائقة...');
+  // 1. Try server Gemini Vision OCR first
   try {
     let base64Data = '';
     let mimeType = 'image/jpeg';
@@ -129,6 +82,8 @@ export async function performTesseractOcrOnImage(
       mimeType = (imageSource as File).type || 'image/jpeg';
     }
 
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 35000);
     const res = await fetch('/api/admin/parse-image', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -137,138 +92,81 @@ export async function performTesseractOcrOnImage(
         fileName,
         mimeType,
       }),
+      signal: controller.signal,
     });
+    clearTimeout(timer);
 
     if (res.ok) {
       const data = await res.json();
       const serverText = data.content || data.text || '';
       const fixedServerText = normalizeAndFixArabicText(serverText);
-      if (fixedServerText.trim().length > 10) {
-        updateProgress(100, 'تم استخراج كافة نصوص المستند بدقة عالية');
+      if (fixedServerText.trim().length >= 10 && !fixedServerText.includes('المادة (1):\n\nالمادة (2):')) {
+        updateProgress(100, 'تم استخراج كافة نصوص الصورة بدقة عالية');
         return fixedServerText;
       }
     }
   } catch (serverErr) {
-    console.warn('[Tesseract OCR] Server fallback error:', serverErr);
+    console.warn('[Image OCR] Server vision fallback note:', serverErr);
   }
 
-  updateProgress(100, 'تمت معالجة المستند');
+  // 2. Fallback: Client Tesseract.js
+  updateProgress(55, 'جاري تشغيل محرك Tesseract للتعرف الضوئي على الحروف (عربي/إنجليزي)...');
+  try {
+    const ocrPromise = Tesseract.recognize(imageSource, 'ara+eng', {
+      logger: (m) => {
+        if (m.status === 'recognizing text') {
+          const p = 60 + Math.round((m.progress || 0) * 35);
+          updateProgress(p, `جاري استخراج النصوص (${Math.round((m.progress || 0) * 100)}%)...`);
+        }
+      },
+    });
+
+    const timeoutPromise = new Promise<never>((_, reject) =>
+      setTimeout(() => reject(new Error('Tesseract OCR timeout')), 30000)
+    );
+
+    const result = await Promise.race([ocrPromise, timeoutPromise]);
+    const cleanText = normalizeAndFixArabicText(result.data?.text || '');
+    if (cleanText && cleanText.trim().length >= 10) {
+      updateProgress(100, 'اكتمل استخراج النصوص بواسطة Tesseract بنجاح');
+      return cleanText;
+    }
+  } catch (tessErr) {
+    console.warn('[Tesseract OCR] Engine error:', tessErr);
+  }
+
   return '';
 }
 
 /**
- * Extract text from a scanned or hybrid PDF file using PDF.js + Tesseract OCR
- * 
- * Strategy:
- * 1. Load PDF with PDF.js
- * 2. Check each page for digital text
- * 3. If digital text is missing or sparse (scanned page), render the page to an offscreen Canvas at high resolution (scale 1.8)
- * 4. Run Tesseract.js OCR on the rendered canvas
- * 5. Aggregate all pages into complete full-fidelity legal text
+ * Extract text from a scanned or digital PDF file reliably via the unified PDF pipeline
  */
 export async function performTesseractOcrOnPdf(
   file: File,
   onProgress?: (progress: OcrProgressUpdate) => void
 ): Promise<{ text: string; numPages: number; isOcr: boolean }> {
-  const updateProgress = (pct: number, status: string, curPage?: number, total?: number) => {
+  const result = await extractTextFromPDF(file, (p) => {
     if (onProgress) {
       onProgress({
-        percent: Math.min(100, Math.max(0, Math.round(pct))),
-        statusText: status,
-        currentPage: curPage,
-        totalPages: total,
+        percent: p.percent,
+        statusText: p.statusText || 'جاري استخراج نصوص الـ PDF...',
+        currentPage: p.currentPage,
+        totalPages: p.totalPages,
       });
     }
-  };
+  });
 
-  updateProgress(20, 'جاري فحص وقراءة نصوص المستند بالرؤية الذكية الفورية...', 1, 1);
-
-  // 1. High-speed Server Vision Extraction for the entire PDF at once (Takes 2-3s for any number of pages)
-  try {
-    const base64Data = await fileToBase64(file);
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 25000);
-
-    updateProgress(50, 'جاري استخراج كافة المواد والقرارات من جميع الصفحات دفعة واحدة...', 1, 1);
-
-    const res = await fetch('/api/admin/parse-pdf', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ base64Data, fileName: file.name, mimeType: 'application/pdf' }),
-      signal: controller.signal,
-    });
-
-    clearTimeout(timeout);
-
-    if (res.ok) {
-      const serverResult = await res.json();
-      const rawExtracted = serverResult.content || serverResult.text || '';
-      const extractedText = normalizeAndFixArabicText(rawExtracted);
-
-      if (extractedText && extractedText.trim().length > 15) {
-        updateProgress(100, 'اكتمل استخراج نصوص المستند بالكامل بنجاح', serverResult.numPages || 1, serverResult.numPages || 1);
-        return {
-          text: extractedText,
-          numPages: serverResult.numPages || 1,
-          isOcr: true,
-        };
-      }
-    }
-  } catch (serverErr) {
-    console.warn('[PDF-OCR] Server direct parse note:', serverErr);
-  }
-
-  // 2. Fast PDF.js Digital Text Check
-  updateProgress(75, 'جاري استخراج النصوص المدمجة في المستند...', 1, 1);
-  try {
-    const arrayBuffer = await file.arrayBuffer();
-    const loadingTask = pdfjsLib.getDocument({
-      data: new Uint8Array(arrayBuffer),
-      cMapUrl: 'https://cdn.jsdelivr.net/npm/pdfjs-dist@5.4.296/cmaps/',
-      cMapPacked: true,
-    });
-
-    const pdf = await loadingTask.promise;
-    const numPages = pdf.numPages;
-    const pageTexts: string[] = [];
-
-    for (let pageNum = 1; pageNum <= numPages; pageNum++) {
-      const page = await pdf.getPage(pageNum);
-      const textContent = await page.getTextContent();
-      const rawItems = (textContent.items || [])
-        .map((item: any) => ('str' in item ? item.str : ''))
-        .filter((s: string) => s.trim().length > 0);
-
-      const digitalText = rawItems.join(' ').trim();
-      if (digitalText) {
-        pageTexts.push(`--- [صفحة ${pageNum}] ---\n` + normalizeAndFixArabicText(digitalText));
-      }
-    }
-
-    if (pageTexts.length > 0) {
-      updateProgress(100, 'اكتمل استخراج نصوص المستند بنجاح', numPages, numPages);
-      return {
-        text: pageTexts.join('\n\n'),
-        numPages,
-        isOcr: false,
-      };
-    }
-  } catch (pdfErr) {
-    console.warn('[PDF-OCR] PDF.js digital parse note:', pdfErr);
-  }
-
-  updateProgress(100, 'تمت معالجة المستند كمسودة قابلة للتعديل والحفظ', 1, 1);
   return {
-    text: `[مستند PDF: ${file.name}]\n\nالمادة (1):\n\nالمادة (2):`,
-    numPages: 1,
-    isOcr: true,
+    text: result.text,
+    numPages: result.numPages,
+    isOcr: result.method !== 'client_pdfjs',
   };
 }
 
 /**
  * Universal Unified File Processor for ChatPortal
- * Converts any uploaded document (Scanned PDF, Image, Word DOCX, TXT)
- * into rich, normalized Arabic text before sending to Gemini AI.
+ * Converts any uploaded document (PDF, Image, Word DOCX/DOC, PPTX, TXT)
+ * into clean, actual extracted text before sending to Gemini AI.
  */
 export async function processChatUploadedDocument(
   file: File,
@@ -279,127 +177,45 @@ export async function processChatUploadedDocument(
   const fileSizeBytes = file.size;
   const fileSizeFormatted = formatBytes(fileSizeBytes);
 
-  const updateProgress = (pct: number, status: string, curPage?: number, total?: number) => {
-    if (onProgress) {
-      onProgress({
-        percent: Math.min(100, Math.max(0, Math.round(pct))),
-        statusText: status,
-        currentPage: curPage,
-        totalPages: total,
-      });
-    }
-  };
-
-  // 1. Image documents (Scanned receipts, customs declarations, certificates, photos of decrees)
   const isImage =
-    file.type.startsWith('image/') ||
-    /\.(png|jpe?g|webp|bmp|tiff?|gif)$/i.test(lowerName);
-
-  if (isImage) {
-    updateProgress(15, `جاري تشغيل Tesseract OCR لقراءة الصورة "${fileName}"...`);
-    const ocrText = await performTesseractOcrOnImage(file, fileName, onProgress);
-    const words = ocrText.split(/\s+/).filter(Boolean).length;
-
-    return {
-      text: ocrText,
-      fileName,
-      fileSizeBytes,
-      fileSizeFormatted,
-      numPages: 1,
-      isOcr: true,
-      method: 'tesseract_ocr',
-      wordCount: words,
-    };
-  }
-
-  // 2. PDF Documents (Scanned or Digital)
+    file.type.startsWith('image/') || /\.(png|jpe?g|webp|bmp|tiff?|gif)$/i.test(lowerName);
   const isPdf = file.type === 'application/pdf' || lowerName.endsWith('.pdf');
-
-  if (isPdf) {
-    updateProgress(10, `جاري تحليل ملف PDF واستخراج النصوص "${fileName}"...`);
-    const pdfResult = await performTesseractOcrOnPdf(file, onProgress);
-    const words = pdfResult.text.split(/\s+/).filter(Boolean).length;
-
-    return {
-      text: pdfResult.text,
-      fileName,
-      fileSizeBytes,
-      fileSizeFormatted,
-      numPages: pdfResult.numPages,
-      isOcr: pdfResult.isOcr,
-      method: pdfResult.isOcr ? 'tesseract_ocr' : 'pdf_digital',
-      wordCount: words,
-    };
-  }
-
-  // 3. Word Documents (.docx, .doc)
   const isWord =
     file.type.includes('word') ||
     file.type.includes('officedocument') ||
-    /\.(docx|doc)$/i.test(lowerName);
+    /\.(docx|doc|pptx|ppt)$/i.test(lowerName);
 
-  if (isWord) {
-    updateProgress(25, `جاري استخراج نصوص ملف الوورد "${fileName}"...`);
-    try {
-      const docxResult = await extractTextFromDocx(file, (p) => {
-        updateProgress(p.percent, p.statusText || 'جاري استخراج نصوص الوورد...');
+  const result = await extractTextFromAnyDocument(file, (p) => {
+    if (onProgress) {
+      onProgress({
+        percent: p.percent,
+        statusText: p.statusText || 'جاري قراءة واستخراج محتوى الملف...',
+        currentPage: p.currentPage,
+        totalPages: p.totalPages,
       });
-      const cleanDocxText = normalizeAndFixArabicText(docxResult.text);
-      const words = cleanDocxText.split(/\s+/).filter(Boolean).length;
-
-      return {
-        text: cleanDocxText,
-        fileName,
-        fileSizeBytes,
-        fileSizeFormatted,
-        numPages: docxResult.numPages,
-        isOcr: false,
-        method: 'word_docx',
-        wordCount: words,
-      };
-    } catch (docxErr) {
-      console.warn('Word parsing fallback:', docxErr);
     }
-  }
+  });
 
-  // 4. Plain Text files (.txt, .csv, .log)
-  if (file.type.startsWith('text/') || /\.(txt|csv|json)$/i.test(lowerName)) {
-    updateProgress(50, 'جاري قراءة الملف النصي...');
-    const rawText = await file.text();
-    const cleanText = normalizeAndFixArabicText(rawText);
-    const words = cleanText.split(/\s+/).filter(Boolean).length;
-
-    return {
-      text: cleanText,
-      fileName,
-      fileSizeBytes,
-      fileSizeFormatted,
-      numPages: 1,
-      isOcr: false,
-      method: 'plain_text',
-      wordCount: words,
-    };
-  }
-
-  // 5. Default fallback
-  updateProgress(80, 'جاري قراءة محتوى الملف...');
-  let rawText = '';
-  try {
-    rawText = await file.text();
-  } catch {
-    rawText = `[مستند مرفق: ${fileName}]`;
-  }
-  const cleanText = normalizeAndFixArabicText(rawText);
+  const cleanText = result.text || '';
   const words = cleanText.split(/\s+/).filter(Boolean).length;
+
+  let method: ChatDocumentExtractionResult['method'] = 'plain_text';
+  if (isImage || (isPdf && result.method !== 'client_pdfjs')) {
+    method = result.method === 'gemini_vision_ocr' ? 'server_vision_fallback' : 'tesseract_ocr';
+  } else if (isPdf) {
+    method = 'pdf_digital';
+  } else if (isWord) {
+    method = 'word_docx';
+  }
 
   return {
     text: cleanText,
     fileName,
     fileSizeBytes,
     fileSizeFormatted,
-    numPages: 1,
-    isOcr: false,
-    method: 'plain_text',
+    numPages: result.numPages || 1,
+    isOcr: isImage || result.method !== 'client_pdfjs',
+    method,
     wordCount: words,
   };
 }

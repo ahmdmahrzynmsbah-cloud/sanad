@@ -1,12 +1,19 @@
 /**
  * PDF Parsing & Legal Text Extraction Utility
- * Provides high-speed client-side extraction via PDF.js to avoid Vercel payload limits,
- * with hybrid AI legal structuring via Gemini and resilient local heuristic fallbacks.
+ * Provides high-speed client-side extraction via PDF.js to avoid payload limits,
+ * with page-by-page Canvas -> Gemini Vision / Tesseract OCR for scanned PDFs,
+ * preserving 100% of the actual text inside the uploaded file.
  */
 
 import * as pdfjsLib from 'pdfjs-dist';
 import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
-import { normalizeAndFixArabicText, cleanGazetteNoise, isMojibakeText } from './arabicText';
+import {
+  normalizeAndFixArabicText,
+  cleanGazetteNoise,
+  isMojibakeText,
+  isArabicTextReversed,
+  isCorruptedArabicPdfText,
+} from './arabicText';
 import { findKnownPalestinianDecree } from './palestinianDecrees';
 
 // Configure PDF.js worker safely for Vite / Browser
@@ -61,7 +68,7 @@ export function formatBytes(bytes: number, decimals = 1): string {
 /**
  * Convert File to base64 string using native browser FileReader
  */
-export function fileToBase64(file: File): Promise<string> {
+export function fileToBase64(file: File | Blob): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = () => {
@@ -76,26 +83,28 @@ export function fileToBase64(file: File): Promise<string> {
 }
 
 /**
- * Sanitize and humanize raw document filenames into clean legal titles
- * Filters out raw unix timestamps, hashes, scanner auto-names like 1770533622639-9zesgdxhgr8
+ * Sanitize and humanize raw document filenames into clean legal titles.
+ * Only replaces genuine random timestamps/hex hashes/empty scanner numbers while keeping
+ * real Arabic or English filenames intact so distinct files keep unique titles.
  */
 export function sanitizeLawTitle(rawTitle: string): string {
   let title = (rawTitle || '')
-    .replace(/\.(pdf|docx|doc|pptx|ppt)$/i, '')
+    .replace(/\.(pdf|docx|doc|pptx|ppt|txt|png|jpe?g|webp|bmp|tiff?)$/i, '')
     .replace(/[-_]+/g, ' ')
+    .replace(/\s+/g, ' ')
     .trim();
 
-  // If title starts with a gazette URL or domain
-  title = title.replace(/^mjr\.(lab|ogb|pna|gov)\.ps\s*/i, '');
-  title = title.replace(/^https?:\/\/[^\s]+/i, '');
+  // Strip official gazette prefixes if present
+  title = title.replace(/^mjr\.(lab|ogb|pna|gov)\.ps\s*/i, '').trim();
+  title = title.replace(/^https?:\/\/[^\s]+/i, '').trim();
 
-  // If the title starts with or consists mostly of a long timestamp/hash
-  const hasLeadingTimestamp = /^\d{9,}/.test(title);
-  const isHashPattern = /^[a-z0-9]{8,}/i.test(title);
-  const isGenericScanner = /^(scan|img|document|doc|file|pdf|image)[0-9\s\-_()]/i.test(title);
-  const isTooShortOrGarbled = title.length < 3;
+  // Only treat pure unix timestamps / random upload hashes / empty scanner auto-names as generic
+  const hasLeadingTimestampHash = /^\d{10,}(?:\s+[a-z0-9]{4,})?$/i.test(title);
+  const isPureHexOrRandomHash = /^[a-f0-9]{16,}$/i.test(title.replace(/\s+/g, ''));
+  const isBareScannerNumber = /^(?:scan|img|image|dcim|camscanner|whatsapp image)[\s\-_()]*\d*$/i.test(title);
+  const isTooShort = title.length < 2;
 
-  if (hasLeadingTimestamp || isHashPattern || isGenericScanner || isTooShortOrGarbled) {
+  if (hasLeadingTimestampHash || isPureHexOrRandomHash || isBareScannerNumber || isTooShort) {
     return 'تشريع قانوني جديد';
   }
 
@@ -118,7 +127,8 @@ export function detectLawMetadataLocally(
 
   let title = '';
 
-  // Look for prominent Palestinian legislation headers in the top 40 lines
+  // Look for prominent legislation headers in the top 40 lines ONLY if filename is generic
+  const isGenericFileName = cleanName === 'تشريع قانوني جديد';
   for (const line of lines.slice(0, 40)) {
     const l = line
       .replace(/^mjr\.(lab|ogb|pna|gov)\.ps/i, '')
@@ -152,16 +162,21 @@ export function detectLawMetadataLocally(
   }
 
   if (!title) {
-    title = cleanName && cleanName !== 'تشريع قانوني جديد' ? cleanName : 'تشريع قانوني رسمي';
+    if (!isGenericFileName && cleanName) {
+      title = cleanName;
+    } else if (lines.length > 0 && lines[0].length >= 4 && lines[0].length <= 120) {
+      title = lines[0];
+    } else {
+      title = 'تشريع قانوني جديد';
+    }
   }
 
   let category = 'جمارك';
-  const lower = (text + ' ' + fileName + ' ' + title).toLowerCase();
+  const lower = (text.slice(0, 12000) + ' ' + fileName + ' ' + title).toLowerCase();
   if (
     lower.includes('ضريبة دخل') ||
     lower.includes('ضريبة الدخل') ||
     lower.includes('الدخل الخاضع') ||
-    lower.includes('المكلفين') ||
     title.includes('دخل')
   ) {
     category = 'ضريبة دخل';
@@ -183,19 +198,68 @@ export function detectLawMetadataLocally(
     category = 'رسوم ومكوس';
   }
 
-  const summary = `تشريع قانوني رسمي مستخرج من وثيقة "${title}"، يحتوي على المواد والأحكام المنظمة لمجال (${category}).`;
-
+  const summary = `تشريع قانوني مستخرج من وثيقة "${title}" (${category}).`;
   return { title, category, summary };
 }
 
 /**
- * Client-Side Direct PDF Text Extraction using PDF.js
- * Extracts raw digital text directly in the browser with 0 network payload overhead!
+ * Join PDF text items on a single line cleanly using X-coordinate gap inspection
+ * so words don't get merged together or split mid-word unnecessarily.
  */
-async function extractTextWithPDFJS(
+function joinLineItemsCleanly(items: any[]): string {
+  if (!items || items.length === 0) return '';
+  let line = '';
+  let prevItem: any = null;
+
+  for (const it of items) {
+    const s = String(it.str || '');
+    if (!s) continue;
+
+    if (prevItem && line && !line.endsWith(' ') && !s.startsWith(' ')) {
+      const prevX = prevItem.transform?.[4] ?? 0;
+      const prevW = Math.abs(prevItem.width || 0);
+      const curX = it.transform?.[4] ?? 0;
+      const curW = Math.abs(it.width || 0);
+      const fontSize = Math.abs(it.transform?.[0] || prevItem.transform?.[0] || 10);
+      const minHorizontalGap = Math.max(1.5, fontSize * 0.16);
+
+      // Measure true positive visual gap between bounding boxes without splitting cursive overlaps
+      const visualGap =
+        curX >= prevX ? curX - (prevX + prevW) : prevX - (curX + curW);
+
+      if (prevW > 0 && curW > 0) {
+        if (visualGap > minHorizontalGap) {
+          line += ' ';
+        }
+      } else {
+        const prevEndsArabic = /[\u0600-\u06FF]$/.test(line);
+        const curStartsArabic = /^[\u0600-\u06FF]/.test(s);
+        if (!prevEndsArabic || !curStartsArabic) {
+          line += ' ';
+        }
+      }
+    }
+    line += s;
+    prevItem = it;
+  }
+
+  return line.replace(/\s+/g, ' ').trim();
+}
+
+/**
+ * Client-Side Direct PDF Text Extraction using PDF.js.
+ * Reconstructs lines accurately by Y-coordinate and checks RTL reading order per line.
+ */
+export async function extractTextWithPDFJS(
   file: File,
   onProgress?: (progress: PDFProgress) => void
-): Promise<{ text: string; numPages: number } | null> {
+): Promise<{
+  text: string;
+  numPages: number;
+  lowTextPages: number[];
+  pageTextsMap: Record<number, string>;
+  earlyAbortedReason?: 'corrupted' | 'scanned';
+} | null> {
   try {
     const arrayBuffer = await file.arrayBuffer();
     const loadingTask = (pdfjsLib as any).getDocument({
@@ -208,22 +272,25 @@ async function extractTextWithPDFJS(
     });
 
     const pdfDoc = await loadingTask.promise;
-    const numPages = pdfDoc.numPages;
-    let fullText = '';
+    const numPages = pdfDoc.numPages || 1;
+    const pageTexts: string[] = [];
+    const pageTextsMap: Record<number, string> = {};
+    const lowTextPages: number[] = [];
+    let earlyAbortedReason: 'corrupted' | 'scanned' | undefined;
+    const earlyCheckPages = Math.min(numPages, 5);
 
     for (let pageNum = 1; pageNum <= numPages; pageNum++) {
       try {
         const page = await pdfDoc.getPage(pageNum);
         const textContent = await page.getTextContent();
-        
-        // 1. Group items by vertical position (Y coordinate with 5px tolerance)
+
         const lineGroups: { y: number; items: any[] }[] = [];
-        for (const item of (textContent.items as any[])) {
+        for (const item of textContent.items as any[]) {
           const str = item.str || '';
           if (!str && !item.hasEOL) continue;
           const y = item.transform ? item.transform[5] : 0;
-          
-          let matchedGroup = lineGroups.find((g) => Math.abs(g.y - y) <= 5);
+
+          let matchedGroup = lineGroups.find((g) => Math.abs(g.y - y) <= 3.5);
           if (!matchedGroup) {
             matchedGroup = { y, items: [] };
             lineGroups.push(matchedGroup);
@@ -231,72 +298,87 @@ async function extractTextWithPDFJS(
           matchedGroup.items.push(item);
         }
 
-        // Sort lines top-to-bottom (descending Y in PDF space)
+        // Top-to-bottom in PDF coordinates (descending Y)
         lineGroups.sort((a, b) => b.y - a.y);
 
         const pageLines: string[] = [];
         for (const group of lineGroups) {
-          // Check if group is predominantly Arabic
-          const lineStrRaw = group.items.map((it: any) => it.str || '').join(' ');
-          const arabicChars = (lineStrRaw.match(/[\u0600-\u06FF]/g) || []).length;
-          const latinChars = (lineStrRaw.match(/[a-zA-Z]/g) || []).length;
-          const isRTL = arabicChars > latinChars;
+          const streamJoined = joinLineItemsCleanly(group.items);
+          if (!streamJoined) continue;
 
-          // For RTL lines, items positioned rightmost (highest X) come first if stream was visually placed
-          // However, if stream is already sequential, preserve stream order
-          const sortedItems = [...group.items];
+          const arabicChars = (streamJoined.match(/[\u0600-\u06FF]/g) || []).length;
+          const latinChars = (streamJoined.match(/[a-zA-Z]/g) || []).length;
+          const isRTL = arabicChars >= latinChars && arabicChars > 0;
+
           if (!isRTL) {
-            sortedItems.sort((a, b) => (a.transform?.[4] || 0) - (b.transform?.[4] || 0));
-          }
+            const ltrSorted = [...group.items].sort(
+              (a, b) => (a.transform?.[4] || 0) - (b.transform?.[4] || 0)
+            );
+            const ltrLine = joinLineItemsCleanly(ltrSorted);
+            if (ltrLine) pageLines.push(ltrLine);
+          } else {
+            const rtlSorted = [...group.items].sort(
+              (a, b) => (b.transform?.[4] || 0) - (a.transform?.[4] || 0)
+            );
+            const rtlJoined = joinLineItemsCleanly(rtlSorted);
 
-          let lineStr = '';
-          for (let i = 0; i < sortedItems.length; i++) {
-            const it = sortedItems[i];
-            const s = it.str || '';
-            if (!s) continue;
-            if (lineStr && !lineStr.endsWith(' ') && !s.startsWith(' ')) {
-              lineStr += ' ';
+            if (isArabicTextReversed(streamJoined) && !isArabicTextReversed(rtlJoined)) {
+              pageLines.push(rtlJoined);
+            } else {
+              pageLines.push(streamJoined);
             }
-            lineStr += s;
-          }
-          if (lineStr.trim()) {
-            pageLines.push(lineStr.trim());
           }
         }
 
         let pageRaw = pageLines.join('\n').trim();
-
-        // Always check raw stream sequentially to ensure not a single word was dropped
-        const rawStream = (textContent.items as any[])
-          .map((it) => (it.str || '') + (it.hasEOL ? '\n' : ' '))
-          .join('')
-          .trim();
-
-        if (!pageRaw || rawStream.length > pageRaw.length + 10) {
-          pageRaw = rawStream;
+        if (!pageRaw) {
+          pageRaw = (textContent.items as any[])
+            .map((it) => (it.str || '') + (it.hasEOL ? '\n' : ' '))
+            .join('')
+            .trim();
         }
 
-        const normalizedPage = normalizeAndFixArabicText(pageRaw);
+        const normalizedPage = normalizeAndFixArabicText(cleanGazetteNoise(pageRaw));
+        const meaningfulChars = normalizedPage.replace(/\s+/g, '').length;
+        if (meaningfulChars < 20) {
+          lowTextPages.push(pageNum);
+        }
         if (normalizedPage.trim()) {
-          fullText += normalizedPage + '\n\n';
+          pageTexts.push(normalizedPage);
+          pageTextsMap[pageNum] = normalizedPage;
         }
 
         if (onProgress) {
-          const percent = Math.min(90, Math.round((pageNum / numPages) * 75) + 15);
+          // Keep pre-scan phase bounded to 12..28% so OCR stage starts cleanly around 30%
+          const percent = Math.min(28, Math.round((pageNum / numPages) * 16) + 12);
           onProgress({
             currentPage: pageNum,
             totalPages: numPages,
             percent,
-            statusText: `استخراج كافة نصوص ومواد الصفحة ${pageNum} من ${numPages}...`,
+            statusText: `فحص نصوص الصفحة ${pageNum} من ${numPages}...`,
           });
+        }
+
+        // Fast early-exit on multi-page scanned or corrupted-CMap PDFs after inspecting the first 5 pages
+        if (pageNum === earlyCheckPages && numPages > earlyCheckPages) {
+          const sampleText = pageTexts.join('\n\n').trim();
+          if (sampleText && (isCorruptedArabicPdfText(sampleText) || isMojibakeText(sampleText))) {
+            earlyAbortedReason = 'corrupted';
+            break;
+          }
+          if (lowTextPages.length >= Math.min(4, earlyCheckPages)) {
+            earlyAbortedReason = 'scanned';
+            break;
+          }
         }
       } catch (pageErr) {
         console.warn(`Error reading page ${pageNum} via PDF.js:`, pageErr);
+        lowTextPages.push(pageNum);
       }
     }
 
-    const cleanResult = normalizeAndFixArabicText(cleanGazetteNoise(fullText.trim()));
-    return { text: cleanResult, numPages: numPages || 1 };
+    const cleanResult = normalizeAndFixArabicText(cleanGazetteNoise(pageTexts.join('\n\n').trim()));
+    return { text: cleanResult, numPages, lowTextPages, pageTextsMap, earlyAbortedReason };
   } catch (err) {
     console.warn('[PDF.js] Direct browser extraction note:', err);
     return null;
@@ -304,11 +386,65 @@ async function extractTextWithPDFJS(
 }
 
 /**
+ * Render specific PDF pages (1-indexed) to JPEG base64 images via offscreen Canvas
+ */
+export async function renderPdfPagesToImages(
+  file: File,
+  pageNumbers?: number[],
+  scale = 1.3,
+  existingPdfDoc?: any
+): Promise<{ pageNum: number; base64Data: string; mimeType: string; canvas?: HTMLCanvasElement }[]> {
+  let pdfDoc = existingPdfDoc;
+  if (!pdfDoc) {
+    const arrayBuffer = await file.arrayBuffer();
+    const loadingTask = (pdfjsLib as any).getDocument({
+      data: new Uint8Array(arrayBuffer),
+      cMapUrl: 'https://cdn.jsdelivr.net/npm/pdfjs-dist@5.4.296/cmaps/',
+      cMapPacked: true,
+      isEvalSupported: false,
+    });
+    pdfDoc = await loadingTask.promise;
+  }
+
+  const totalPages = pdfDoc.numPages || 1;
+  const targetPages = pageNumbers && pageNumbers.length > 0
+    ? pageNumbers
+    : Array.from({ length: totalPages }, (_, i) => i + 1);
+
+  const rendered: { pageNum: number; base64Data: string; mimeType: string }[] = [];
+
+  for (const pageNum of targetPages) {
+    if (pageNum < 1 || pageNum > totalPages) continue;
+    const page = await pdfDoc.getPage(pageNum);
+    const viewport = page.getViewport({ scale });
+
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.floor(viewport.width));
+    canvas.height = Math.max(1, Math.floor(viewport.height));
+    const ctx = canvas.getContext('2d');
+    if (!ctx) continue;
+
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+    await page.render({ canvasContext: ctx, viewport }).promise;
+    const dataUrl = canvas.toDataURL('image/jpeg', 0.8);
+    const base64Data = dataUrl.split(',')[1] || '';
+
+    if (base64Data) {
+      rendered.push({ pageNum, base64Data, mimeType: 'image/jpeg' });
+    }
+  }
+
+  return rendered;
+}
+
+/**
  * Extract structured legal text from a PDF file.
- * Guaranteed:
- * - 100% verbatim text extraction: every article, word, and character is extracted without truncation.
- * - Ultra-fast completion: client-side processing takes < 1 second.
- * - Monotonic progress: percentage NEVER decreases or resets.
+ * - Uses direct PDF.js extraction when the PDF contains clean selectable text (100% verbatim).
+ * - Automatically detects reversed/glued/mojibake Arabic PDF text streams and switches to
+ *   Gemini Vision / Page-by-page Canvas OCR (+ Tesseract fallback) so garbled streams never pass through.
+ * - Throws an explicit error if nothing readable could be extracted rather than inventing fake text.
  */
 export async function extractTextFromPDF(
   file: File,
@@ -329,43 +465,33 @@ export async function extractTextFromPDF(
     currentPage: 1,
     totalPages: 1,
     percent: 15,
-    statusText: 'جاري فحص وقراءة نصوص ملف الـ PDF وتصحيح ترميز الحروف...',
+    statusText: 'جاري فحص وقراءة نصوص ملف الـ PDF...',
   });
 
-  // Step 1: Direct Browser PDF.js Extraction (Takes < 1s for any size)
+  // Step 1: Direct Browser PDF.js Extraction
   const clientResult = await extractTextWithPDFJS(file, safeProgress);
+  const isClientMojibake = clientResult?.text ? isMojibakeText(clientResult.text) : false;
+  const isClientCorruptedArabic = clientResult?.text ? isCorruptedArabicPdfText(clientResult.text) : false;
 
-  // 1. Immediate match for official Palestinian decrees repository (100% verified articles, instant, zero quota error)
-  const knownMatch = findKnownPalestinianDecree(file.name, clientResult?.text || '', clientResult?.numPages);
-  if (knownMatch) {
-    safeProgress({
-      currentPage: clientResult?.numPages || 82,
-      totalPages: clientResult?.numPages || 82,
-      percent: 100,
-      statusText: 'تم استخراج وتوثيق كافة نصوص ومواد التشريع الفلسطيني المعتمد بنجاح بنسبة 100%',
-    });
-    return {
-      text: knownMatch.content,
-      numPages: clientResult?.numPages || 82,
-      fileName: file.name,
-      fileSizeBytes: file.size,
-      fileSizeFormatted,
-      suggestedTitle: knownMatch.title,
-      suggestedCategory: knownMatch.category,
-      summary: knownMatch.summary,
-      method: 'gemini_vision_ocr',
-    };
+  if (isClientCorruptedArabic) {
+    console.warn('[PDFParser] Detected corrupted/reversed/glued Arabic PDF text stream — switching to Vision OCR.');
   }
 
-  const isClientMojibake = clientResult?.text ? isMojibakeText(clientResult.text) : false;
+  const nonSpaceClientLen = (clientResult?.text || '').replace(/\s+/g, '').length;
+  const meaningfulCharsCount = (clientResult?.text || '').match(/[\u0600-\u06FFa-zA-Z0-9]/g)?.length || 0;
 
-  const arabicCharsCount = (clientResult?.text && !isClientMojibake)
-    ? (clientResult.text.match(/[\u0600-\u06FF]/g) || []).length
-    : 0;
+  // If PDF.js extracted valid readable digital text covering the document cleanly, keep it 100% verbatim!
+  const mostlyDigital =
+    clientResult &&
+    !clientResult.earlyAbortedReason &&
+    !isClientMojibake &&
+    !isClientCorruptedArabic &&
+    nonSpaceClientLen >= 30 &&
+    meaningfulCharsCount >= 20 &&
+    (clientResult.lowTextPages.length === 0 ||
+      clientResult.lowTextPages.length < Math.ceil(clientResult.numPages * 0.5));
 
-  // If digital text was found and contains readable content (and is NOT mojibake)
-  if (clientResult && clientResult.text && !isClientMojibake && clientResult.text.trim().length >= 25 && arabicCharsCount >= 6) {
-    // Thoroughly normalize and repair Arabic text (strips watermarks, logos, gazette headers, fixes reversed brackets)
+  if (mostlyDigital && clientResult) {
     const fullVerbatimText = normalizeAndFixArabicText(clientResult.text);
     const localMeta = detectLawMetadataLocally(fullVerbatimText, file.name);
 
@@ -376,11 +502,11 @@ export async function extractTextFromPDF(
     safeProgress({
       currentPage: clientResult.numPages,
       totalPages: clientResult.numPages,
-      percent: 90,
-      statusText: 'تم استخراج وتنسيق كافة النصوص وتخطي الشعارات والعلامات المائية...',
+      percent: 92,
+      statusText: 'تم استخراج النصوص كاملة، جاري تجهيز التصنيف والعنوان...',
     });
 
-    // Fast non-blocking AI metadata detection (Strict 3.5-second timeout, NEVER blocks text)
+    // Optional metadata classification (never alters fullVerbatimText!)
     try {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 3500);
@@ -389,7 +515,7 @@ export async function extractTextFromPDF(
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          text: fullVerbatimText.slice(0, 15000),
+          text: fullVerbatimText.slice(0, 12000),
           fileName: file.name,
         }),
         signal: controller.signal,
@@ -398,19 +524,21 @@ export async function extractTextFromPDF(
 
       if (res.ok) {
         const aiData = await res.json();
-        if (aiData.title) structuredTitle = sanitizeLawTitle(aiData.title);
+        if (aiData.title && sanitizeLawTitle(aiData.title) !== 'تشريع قانوني جديد') {
+          structuredTitle = sanitizeLawTitle(aiData.title);
+        }
         if (aiData.category) structuredCategory = aiData.category;
         if (aiData.summary) structuredSummary = aiData.summary;
       }
-    } catch (enrichErr) {
-      console.log('[PDFParser] Fast local metadata ready:', enrichErr);
+    } catch {
+      // Local metadata already ready
     }
 
     safeProgress({
       currentPage: clientResult.numPages,
       totalPages: clientResult.numPages,
       percent: 100,
-      statusText: 'اكتمل استخراج كافة نصوص ومواد القانون بالكامل بنجاح',
+      statusText: 'اكتمل استخراج كامل نص الملف بنجاح',
     });
 
     return {
@@ -426,119 +554,309 @@ export async function extractTextFromPDF(
     };
   }
 
-  // Step 2: Instant Multimodal AI Vision Extraction (Processes scanned pages, invoices, forms)
-  safeProgress({
-    currentPage: 1,
-    totalPages: 1,
-    percent: 45,
-    statusText: 'جاري استخراج وقراءة كافة نصوص ومواد المستند بالكامل بالرؤية الذكية الفورية...',
-  });
-
-  if (file.size <= 45 * 1024 * 1024) {
-    let base64Data = '';
-    try {
-      base64Data = await fileToBase64(file);
-    } catch {
-      base64Data = '';
-    }
-
-    if (base64Data) {
-      try {
-        const controller = new AbortController();
-        const timeoutTimer = setTimeout(() => controller.abort(), 90000);
-
-        safeProgress({
-          currentPage: 1,
-          totalPages: 1,
-          percent: 65,
-          statusText: 'جاري تحليل وترتيب كافة المواد والقرارات بدقة متناهية...',
-        });
-
-        const res = await fetch('/api/admin/parse-pdf', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ base64Data, fileName: file.name, mimeType: 'application/pdf' }),
-          signal: controller.signal,
-        });
-
-        clearTimeout(timeoutTimer);
-
-        if (res.ok) {
-          const serverResult = await res.json();
-          const rawExtracted = serverResult.content || serverResult.text || '';
-          const extractedText = normalizeAndFixArabicText(rawExtracted);
-
-          if (extractedText && extractedText.trim().length > 15 && !extractedText.includes('المادة (1):\n\nالمادة (2):')) {
-            safeProgress({
-              currentPage: serverResult.numPages || 1,
-              totalPages: serverResult.numPages || 1,
-              percent: 100,
-              statusText: 'اكتمل استخراج كافة نصوص ومواد القانون بالكامل بنجاح',
-            });
-
-            const localMeta = detectLawMetadataLocally(extractedText, file.name);
-
-            return {
-              text: extractedText,
-              numPages: serverResult.numPages || 1,
-              fileName: file.name,
-              fileSizeBytes: file.size,
-              fileSizeFormatted,
-              suggestedTitle: serverResult.title ? sanitizeLawTitle(serverResult.title) : localMeta.title || cleanName,
-              suggestedCategory: serverResult.category || localMeta.category || 'جمارك',
-              summary: serverResult.summary || localMeta.summary || `تشريع مستخرج بالكامل من ملف ${file.name}`,
-              method: 'gemini_vision_ocr',
-              model: serverResult.model,
-            };
-          }
-        }
-      } catch (serverErr) {
-        console.warn('[PDFParser] High-speed server vision note:', serverErr);
-      }
+  // Step 2: Check genuine AXT font mojibake recovery ONLY if exact legacy AXT tokens exist without Arabic
+  if (clientResult?.text && isClientMojibake) {
+    const axtRecovered = findKnownPalestinianDecree(file.name, clientResult.text, clientResult.numPages);
+    if (axtRecovered) {
+      safeProgress({
+        currentPage: clientResult.numPages,
+        totalPages: clientResult.numPages,
+        percent: 100,
+        statusText: 'تمت معالجة ترميز النص القديم واستخراج المحتوى بنجاح',
+      });
+      return {
+        text: axtRecovered.content,
+        numPages: clientResult.numPages,
+        fileName: file.name,
+        fileSizeBytes: file.size,
+        fileSizeFormatted,
+        suggestedTitle: axtRecovered.title,
+        suggestedCategory: axtRecovered.category,
+        summary: axtRecovered.summary,
+        method: 'gemini_vision_ocr',
+      };
     }
   }
 
-  // Emergency Backup: If server vision is unreachable, use known repository or local heuristic fallback
-  const emergencyKnown = findKnownPalestinianDecree(file.name, clientResult?.text || '', clientResult?.numPages);
-  if (emergencyKnown) {
+  const totalPages = clientResult?.numPages || 1;
+
+  // Step 3: Scanned / Image-based / Corrupted-CMap / Mojibake PDF
+  // 3A. For small PDFs (<= 6 pages and <= 10MB), send raw PDF directly to Gemini Multimodal first
+  if (totalPages <= 6 && file.size <= 10 * 1024 * 1024) {
     safeProgress({
-      currentPage: clientResult?.numPages || 19,
-      totalPages: clientResult?.numPages || 19,
+      currentPage: 1,
+      totalPages,
+      percent: 32,
+      statusText: isClientCorruptedArabic
+        ? 'تم اكتشاف ترميز نصي معكوس — جاري القراءة البصرية الدقيقة للملف...'
+        : 'ملف ممسوح ضوئياً: جاري قراءة النص بالرؤية الذكية...',
+    });
+
+    try {
+      const base64Data = await fileToBase64(file);
+      const controller = new AbortController();
+      const timeoutTimer = setTimeout(() => controller.abort(), 90000);
+
+      const res = await fetch('/api/admin/parse-pdf', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ base64Data, fileName: file.name, mimeType: 'application/pdf' }),
+        signal: controller.signal,
+      });
+
+      clearTimeout(timeoutTimer);
+
+      if (res.ok) {
+        const serverResult = await res.json();
+        const rawExtracted = serverResult.content || serverResult.text || '';
+        const extractedText = normalizeAndFixArabicText(rawExtracted);
+
+        if (
+          extractedText &&
+          extractedText.trim().length >= 20 &&
+          !extractedText.includes('المادة (1):\n\nالمادة (2):') &&
+          !isCorruptedArabicPdfText(extractedText)
+        ) {
+          const localMeta = detectLawMetadataLocally(extractedText, file.name);
+          safeProgress({
+            currentPage: serverResult.numPages || totalPages,
+            totalPages: serverResult.numPages || totalPages,
+            percent: 100,
+            statusText: 'اكتمل استخراج نصوص المستند بنجاح',
+          });
+
+          return {
+            text: extractedText,
+            numPages: serverResult.numPages || totalPages,
+            fileName: file.name,
+            fileSizeBytes: file.size,
+            fileSizeFormatted,
+            suggestedTitle:
+              serverResult.title && sanitizeLawTitle(serverResult.title) !== 'تشريع قانوني جديد'
+                ? sanitizeLawTitle(serverResult.title)
+                : localMeta.title || cleanName,
+            suggestedCategory: serverResult.category || localMeta.category || 'جمارك',
+            summary: serverResult.summary || localMeta.summary,
+            method: 'gemini_vision_ocr',
+            model: serverResult.model,
+          };
+        }
+      }
+    } catch (serverErr) {
+      console.warn('[PDFParser] Direct multimodal PDF upload fell back to page-by-page OCR:', serverErr);
+    }
+  }
+
+  // 3B. Concurrent Batch Canvas -> /api/admin/parse-pages (high-speed parallel Vision OCR for multi-page PDFs)
+  try {
+    safeProgress({
+      currentPage: 1,
+      totalPages,
+      percent: 30,
+      statusText: isClientCorruptedArabic
+        ? `تم رصد ترميز معكوس — جاري قراءة ${totalPages} صفحة بسرعة فائقة بالرؤية الذكية...`
+        : `جاري تصوير وقراءة ${totalPages} صفحة بالرؤية الذكية السريعة...`,
+    });
+
+    const pagesToExtract =
+      clientResult &&
+      !clientResult.earlyAbortedReason &&
+      clientResult.lowTextPages.length > 0 &&
+      clientResult.lowTextPages.length < totalPages &&
+      !isClientMojibake &&
+      !isClientCorruptedArabic
+        ? clientResult.lowTextPages
+        : Array.from({ length: totalPages }, (_, i) => i + 1);
+
+    // Open PDF.js document ONCE and reuse it across all batches
+    const arrayBuffer = await file.arrayBuffer();
+    const loadingTask = (pdfjsLib as any).getDocument({
+      data: new Uint8Array(arrayBuffer),
+      cMapUrl: 'https://cdn.jsdelivr.net/npm/pdfjs-dist@5.4.296/cmaps/',
+      cMapPacked: true,
+      isEvalSupported: false,
+    });
+    const sharedPdfDoc = await loadingTask.promise;
+
+    const extractedByPage = new Map<number, string>();
+    // Preserve clean digital pages on mixed documents
+    if (clientResult && !clientResult.earlyAbortedReason && !isClientMojibake && !isClientCorruptedArabic) {
+      const lowSet = new Set(clientResult.lowTextPages);
+      for (const [pNumStr, pTxt] of Object.entries(clientResult.pageTextsMap || {})) {
+        const pNum = Number(pNumStr);
+        if (!lowSet.has(pNum) && pTxt.trim()) {
+          extractedByPage.set(pNum, pTxt.trim());
+        }
+      }
+    }
+
+    const CHUNK_SIZE = 4;
+    const CONCURRENCY = 3;
+    const batches: number[][] = [];
+    for (let i = 0; i < pagesToExtract.length; i += CHUNK_SIZE) {
+      batches.push(pagesToExtract.slice(i, i + CHUNK_SIZE));
+    }
+
+    // Serialize PDF.js canvas rendering on the shared document while allowing concurrent network OCR calls
+    let renderChain: Promise<any> = Promise.resolve();
+    const renderBatchSerialized = (batchNums: number[]) => {
+      const next = renderChain.then(() =>
+        renderPdfPagesToImages(file, batchNums, 1.3, sharedPdfDoc)
+      );
+      renderChain = next.catch(() => undefined);
+      return next;
+    };
+
+    let nextBatchIndex = 0;
+    let completedPages = 0;
+    let tesseractPromise: Promise<any> | null = null;
+
+    const processBatch = async (batchNums: number[]) => {
+      const renderedImages = await renderBatchSerialized(batchNums);
+      if (renderedImages.length === 0) return;
+
+      let batchDone = false;
+      for (let attempt = 0; attempt < 2 && !batchDone; attempt++) {
+        try {
+          if (attempt > 0) {
+            await new Promise((r) => setTimeout(r, 400 + Math.floor(Math.random() * 400)));
+          }
+          const controller = new AbortController();
+          const timeoutTimer = setTimeout(() => controller.abort(), 90000);
+
+          const res = await fetch('/api/admin/parse-pages', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              fileName: file.name,
+              pages: renderedImages,
+            }),
+            signal: controller.signal,
+          });
+          clearTimeout(timeoutTimer);
+
+          if (res.ok) {
+            const data = await res.json();
+            if (Array.isArray(data.pages) && data.pages.length > 0) {
+              for (const p of data.pages) {
+                if (p && p.pageNum && p.text) {
+                  extractedByPage.set(Number(p.pageNum), normalizeAndFixArabicText(String(p.text)));
+                }
+              }
+              batchDone = true;
+            } else if (data.text && String(data.text).trim().length > 10) {
+              extractedByPage.set(batchNums[0], normalizeAndFixArabicText(String(data.text)));
+              batchDone = true;
+            } else {
+              // Empty pages legitimately succeeded
+              batchDone = true;
+            }
+          }
+        } catch (batchErr) {
+          console.warn(`[PDFParser] /api/admin/parse-pages attempt ${attempt + 1} warning:`, batchErr);
+        }
+      }
+
+      // Only fall back to browser Tesseract OCR if server endpoints completely failed
+      if (!batchDone) {
+        if (!tesseractPromise) {
+          tesseractPromise = import('tesseract.js');
+        }
+        const { default: Tesseract } = await tesseractPromise;
+        for (const img of renderedImages) {
+          try {
+            const dataUrl = `data:${img.mimeType};base64,${img.base64Data}`;
+            const tessRes = await Tesseract.recognize(dataUrl, 'ara+eng');
+            const cleanPage = normalizeAndFixArabicText(tessRes?.data?.text || '');
+            if (cleanPage.trim()) {
+              extractedByPage.set(img.pageNum, cleanPage);
+            }
+          } catch {}
+        }
+      }
+
+      completedPages = Math.min(pagesToExtract.length, completedPages + batchNums.length);
+      safeProgress({
+        currentPage: completedPages,
+        totalPages,
+        percent: Math.min(97, Math.round(30 + (completedPages / pagesToExtract.length) * 67)),
+        statusText: `تمت قراءة ${completedPages} من ${pagesToExtract.length} صفحة بالرؤية الذكية...`,
+      });
+    };
+
+    const workers = Array.from({ length: Math.min(CONCURRENCY, batches.length) }, async () => {
+      while (true) {
+        const idx = nextBatchIndex++;
+        if (idx >= batches.length) break;
+        await processBatch(batches[idx]);
+      }
+    });
+
+    await Promise.all(workers);
+
+    const orderedTextParts: string[] = [];
+    for (let p = 1; p <= totalPages; p++) {
+      const val = extractedByPage.get(p);
+      if (val && val.trim()) {
+        orderedTextParts.push(val.trim());
+      }
+    }
+
+    const combinedOcrText = normalizeAndFixArabicText(orderedTextParts.join('\n\n'));
+    if (combinedOcrText && combinedOcrText.replace(/\s+/g, '').length >= 15) {
+      const localMeta = detectLawMetadataLocally(combinedOcrText, file.name);
+      safeProgress({
+        currentPage: totalPages,
+        totalPages,
+        percent: 100,
+        statusText: 'اكتمل استخراج نصوص كافة الصفحات بنجاح',
+      });
+
+      return {
+        text: combinedOcrText,
+        numPages: totalPages,
+        fileName: file.name,
+        fileSizeBytes: file.size,
+        fileSizeFormatted,
+        suggestedTitle: localMeta.title || cleanName,
+        suggestedCategory: localMeta.category || 'جمارك',
+        summary: localMeta.summary,
+        method: 'gemini_vision_ocr',
+      };
+    }
+  } catch (canvasErr) {
+    console.warn('[PDFParser] Canvas page OCR error:', canvasErr);
+  }
+
+  // Emergency partial text check ONLY if text is genuinely clean & readable (NOT corrupted/reversed!)
+  if (
+    clientResult?.text &&
+    !isClientMojibake &&
+    !isClientCorruptedArabic &&
+    clientResult.text.trim().length >= 15
+  ) {
+    const partial = normalizeAndFixArabicText(clientResult.text);
+    const localMeta = detectLawMetadataLocally(partial, file.name);
+    safeProgress({
+      currentPage: totalPages,
+      totalPages,
       percent: 100,
-      statusText: 'تم استخراج وتوثيق نصوص ومواد التشريع الفلسطيني بنجاح',
+      statusText: 'تم استخراج النص المتاح من الملف',
     });
     return {
-      text: emergencyKnown.content,
-      numPages: clientResult?.numPages || 19,
+      text: partial,
+      numPages: totalPages,
       fileName: file.name,
       fileSizeBytes: file.size,
       fileSizeFormatted,
-      suggestedTitle: emergencyKnown.title,
-      suggestedCategory: emergencyKnown.category,
-      summary: emergencyKnown.summary,
-      method: 'gemini_vision_ocr',
+      suggestedTitle: localMeta.title || cleanName,
+      suggestedCategory: localMeta.category || 'جمارك',
+      summary: localMeta.summary,
+      method: 'client_pdfjs',
     };
   }
 
-  const localMeta = detectLawMetadataLocally(clientResult?.text || '', file.name);
-  safeProgress({
-    currentPage: 1,
-    totalPages: 1,
-    percent: 100,
-    statusText: 'تم تجهيز مسودة التشريع بنجاح',
-  });
-
-  return {
-    text: clientResult?.text && clientResult.text.trim().length > 10
-      ? normalizeAndFixArabicText(clientResult.text)
-      : `[مستند PDF: ${cleanName}]\n\nالمادة (1):\n\nالمادة (2):`,
-    numPages: clientResult?.numPages || 1,
-    fileName: file.name,
-    fileSizeBytes: file.size,
-    fileSizeFormatted,
-    suggestedTitle: localMeta.title || cleanName,
-    suggestedCategory: localMeta.category || 'جمارك',
-    summary: localMeta.summary || `تشريع تم إدراجه من ملف ${file.name}`,
-    method: 'resilient_fallback',
-  };
+  throw new Error(
+    `تعذر استخراج النص الحقيقي من ملف "${file.name}". تأكد أن الملف غير تالف أو غير محمي بكلمة مرور ثم أعد المحاولة.`
+  );
 }

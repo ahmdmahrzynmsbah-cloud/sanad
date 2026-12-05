@@ -105,78 +105,29 @@ export const PALESTINIAN_KNOWN_DECREES: KnownDecree[] = [
 
 import { BUNDLED_PALESTINE_LAWS } from '../src/data/bundledLaws';
 
-export function findKnownPalestinianDecree(fileName: string, rawText = '', numPages?: number): KnownDecree | null {
-  const normTarget = (fileName + ' ' + rawText)
-    .toLowerCase()
-    .replace(/[-_.]+/g, ' ')
-    .replace(/[أإآ]/g, 'ا')
-    .replace(/ة/g, 'ه');
-
+export function findKnownPalestinianDecree(_fileName: string, rawText = '', _numPages?: number): KnownDecree | null {
   const rawUpper = (rawText || '').slice(0, 10000);
+  if (!rawUpper.trim()) return null;
 
-  // 1. Direct match for Palestinian Anti-Money Laundering Law No. 39 of 2022 (often uploaded as law.pdf, 82 pages)
-  const isLaw39Match =
-    numPages === 82 ||
-    normTarget.includes('39') ||
-    normTarget.includes('غسل') ||
-    normTarget.includes('ارهاب') ||
-    normTarget.includes('193') ||
-    rawUpper.includes('TMjQòa') ||
-    rawUpper.includes('Qòa hcG') ||
-    rawUpper.includes('bEòY ÙYG') ||
-    rawUpper.includes('Yhòa SE\'G') ||
-    rawUpper.includes('Hhõd') ||
-    (fileName.toLowerCase().includes('law') && (numPages === 82 || rawText.length > 30000));
+  const readableArabicWords = rawUpper.match(/[\u0600-\u06FF]{3,}/g);
+  if (readableArabicWords && readableArabicWords.length >= 10) {
+    return null;
+  }
 
-  if (isLaw39Match) {
+  const axtTokens = ['TMjQòa', 'Qòa hcG', 'bEòY ÙYG', "Yhòa SE'G", 'Hhõd'];
+  const axtHits = axtTokens.filter((sig) => rawUpper.includes(sig)).length;
+
+  if (axtHits >= 3) {
     const law39 =
       BUNDLED_PALESTINE_LAWS.find((l) => l.id === 'law-1789470617181-uysx') ||
       BUNDLED_PALESTINE_LAWS.find((l) => l.title.includes('39') && l.title.includes('غسل'));
     if (law39 && law39.content && law39.content.length > 1000) {
       return {
-        keywords: ['قرار بقانون رقم 39 لسنة 2022', 'غسل الاموال', 'تمويل الارهاب', 'law.pdf'],
+        keywords: ['قرار بقانون رقم 39 لسنة 2022', 'غسل الاموال', 'تمويل الارهاب'],
         title: 'قرار بقانون رقم (39) لسنة 2022م بشأن مكافحة غسل الأموال وتمويل الإرهاب',
         category: 'قانون غسيل الاموال',
         summary: 'قرار بقانون فلسطيني شامل لمكافحة غسل الأموال وتمويل الإرهاب منشور في الجريدة الرسمية (الوقائع الفلسطينية) العدد 193 بتاريخ 14/08/2022، يتضمن 101 مادة قانونية شاملة لكافة الأحكام والتعاريف والالتزامات والعقوبات.',
         content: law39.content,
-      };
-    }
-  }
-
-  // 2. Check explicitly registered known decrees
-  for (const decree of PALESTINIAN_KNOWN_DECREES) {
-    for (const kw of decree.keywords) {
-      const normKw = kw
-        .toLowerCase()
-        .replace(/[-_.]+/g, ' ')
-        .replace(/[أإآ]/g, 'ا')
-        .replace(/ة/g, 'ه');
-
-      if (normTarget.includes(normKw)) {
-        return decree;
-      }
-    }
-  }
-
-  // 3. Dynamic match against bundled official Palestinian laws
-  for (const bundled of BUNDLED_PALESTINE_LAWS) {
-    if (!bundled.title || !bundled.content) continue;
-    const cleanBundledTitle = bundled.title
-      .toLowerCase()
-      .replace(/[-_.]+/g, ' ')
-      .replace(/[أإآ]/g, 'ا')
-      .replace(/ة/g, 'ه')
-      .trim();
-
-    const titleWords = cleanBundledTitle.split(/\s+/).filter((w) => w.length > 3);
-    const matchCount = titleWords.filter((w) => normTarget.includes(w)).length;
-    if (titleWords.length >= 3 && matchCount >= Math.ceil(titleWords.length * 0.75)) {
-      return {
-        keywords: [bundled.title],
-        title: bundled.title,
-        category: bundled.category || 'جمارك',
-        summary: bundled.summary || `تشريع رسمي فلسطيني معتمد من قاعدة المعرفة: ${bundled.title}`,
-        content: bundled.content,
       };
     }
   }

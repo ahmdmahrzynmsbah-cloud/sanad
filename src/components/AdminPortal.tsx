@@ -61,7 +61,6 @@ import {
 import { User, Law, LawCategory, LegalCategory, DEFAULT_LEGAL_CATEGORIES, SystemBranding, PlatformAboutData, ContactInfo, Video, RelatedSite, Partner, SubscriptionPlan, Supervisor, ProfessionalProfile } from '../types';
 import { formatBytes, sanitizeLawTitle, PDFProgress } from '../utils/pdfParser';
 import { extractTextFromAnyDocument } from '../utils/documentParser';
-import { findKnownPalestinianDecree } from '../utils/palestinianDecrees';
 import { compressImageClientSide } from '../utils/imageCompressor';
 import { findDuplicateLaw } from '../utils/duplicateLawChecker';
 import { SupervisorsAdminTab } from './admin/SupervisorsAdminTab';
@@ -86,6 +85,7 @@ import {
   directSaveLawToFirestore,
   directSaveLawsBatchToFirestore,
   directFetchLawsFromFirestore,
+  directFetchLawByIdFromFirestore,
   directDeleteLawFromFirestore,
   directSaveBrandingToFirestore,
   directFetchBrandingFromFirestore,
@@ -2512,7 +2512,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ currentAdmin, onLawsUp
             ? {
                 ...item,
                 status: 'parsing',
-                progressPercent: 25,
+                progressPercent: 10,
                 statusText: 'جاري قراءة واستخراج النصوص والمواد القانونية...',
               }
             : item
@@ -2527,6 +2527,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ currentAdmin, onLawsUp
                 ? {
                     ...item,
                     progressPercent: Math.max(item.progressPercent || 0, prog.percent),
+                    pageCount: prog.totalPages && prog.totalPages > 0 ? Math.max(item.pageCount || 1, prog.totalPages) : item.pageCount,
                     statusText: prog.statusText || item.statusText,
                   }
                 : item
@@ -2534,13 +2535,17 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ currentAdmin, onLawsUp
           );
         });
 
+        const extractedText = (result.text || '').trim();
+        if (extractedText.length < 15) {
+          throw new Error('لم يتم العثور على نص مقروء كافٍ داخل هذا الملف.');
+        }
+
         const detectedCategory = matchCategory(result.suggestedCategory);
-        const isScanned = result.method === 'resilient_fallback' || (!result.text || result.text.length < 50);
         const resolvedTitle = sanitizeLawTitle(result.suggestedTitle || nextItem.title || nextItem.fileName);
 
         // Check if the extracted title or content matches an existing law in knowledge base
         const postExtractDup = findDuplicateLaw(
-          { title: resolvedTitle, fileName: nextItem.fileName, content: result.text },
+          { title: resolvedTitle, fileName: nextItem.fileName, content: extractedText },
           laws
         );
 
@@ -2553,7 +2558,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ currentAdmin, onLawsUp
                     status: 'error',
                     title: resolvedTitle,
                     category: detectedCategory,
-                    content: result.text || '',
+                    content: extractedText,
                     error: `هذا الملف أو التشريع موجود بالفعل في قاعدة المعرفة بعنوان "${postExtractDup.matchedLaw?.title}"، ولا يمكن تكراره.`,
                     statusText: 'تشريع مكرر ومسجل مسبقاً',
                     progressPercent: 100,
@@ -2566,6 +2571,9 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ currentAdmin, onLawsUp
           return;
         }
 
+        const isOcrExtracted =
+          result.method === 'gemini_vision_ocr' || result.method === 'tesseract_canvas_ocr';
+
         setQueuedLaws((prev) =>
           prev.map((item) =>
             item.id === targetId
@@ -2574,69 +2582,44 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ currentAdmin, onLawsUp
                   status: 'ready',
                   title: resolvedTitle,
                   category: detectedCategory,
-                  content: result.text || `[مستند تشريعي: ${resolvedTitle}]\n\nالمادة (1):\n\nالمادة (2):`,
+                  content: extractedText,
                   pageCount: result.numPages || item.pageCount,
                   fileSizeFormatted: result.fileSizeFormatted || item.fileSizeFormatted,
                   summary: result.summary,
                   progressPercent: 100,
-                  statusText: isScanned ? 'مستند ممسوح ضوئياً - تم التجهيز كمسودة' : 'تم استخراج المواد بنجاح',
+                  statusText: isOcrExtracted
+                    ? 'تمت قراءة النص الكامل عبر الرؤية الذكية OCR'
+                    : 'تم استخراج النص الكامل للملف بنجاح',
                   isExpanded: true,
-                  isScanned,
+                  isScanned: false,
                   error: undefined,
                 }
               : item
           )
         );
       } catch (err: any) {
-        console.warn('Error processing queued PDF, falling back to editable draft:', err);
-        const knownFallback = findKnownPalestinianDecree(nextItem.fileName);
-        const fallbackTitle = knownFallback?.title || sanitizeLawTitle(nextItem.title || nextItem.fileName);
-        const fallbackCategory = knownFallback?.category ? matchCategory(knownFallback.category) : (nextItem.category || categories[0]?.name || 'جمارك');
-        const fallbackContent = knownFallback?.content || `[مستند تشريعي: ${fallbackTitle}]\n\nالمادة (1):\n\nالمادة (2):`;
-        
-        // Check duplicate on fallback title
-        const fallbackDup = findDuplicateLaw({ title: fallbackTitle, fileName: nextItem.fileName }, laws);
-        if (fallbackDup.isDuplicate) {
-          setQueuedLaws((prev) =>
-            prev.map((item) =>
-              item.id === targetId
-                ? {
-                    ...item,
-                    status: 'error',
-                    title: fallbackTitle,
-                    category: fallbackCategory,
-                    content: '',
-                    error: `هذا الملف موجود بالفعل في قاعدة المعرفة بعنوان "${fallbackDup.matchedLaw?.title}"`,
-                    statusText: 'ملف مكرر ومسجل مسبقاً',
-                    progressPercent: 100,
-                    isExpanded: true,
-                  }
-                : item
-            )
-          );
-          setBatchErrorMessage(`تم رصد ملف مكرر: "${nextItem.fileName}" موجود بالفعل في قاعدة المعرفة.`);
-          return;
-        }
+        console.error('[Queue Extraction Error]:', err);
+        const errMsg =
+          (err && typeof err.message === 'string' && err.message.trim()) ||
+          'تعذر استخراج النص الحقيقي من هذا الملف. يرجى التأكد من أن الملف غير تالف أو محمي بكلمة مرور والمحاولة مجدداً.';
 
         setQueuedLaws((prev) =>
           prev.map((item) =>
             item.id === targetId
               ? {
                   ...item,
-                  status: 'ready',
-                  title: fallbackTitle,
-                  category: fallbackCategory,
-                  content: fallbackContent,
-                  pageCount: item.pageCount || (knownFallback ? 19 : 1),
+                  status: 'error',
+                  content: '',
                   progressPercent: 100,
-                  statusText: knownFallback ? 'تم استخراج المواد بنجاح' : 'مستند ممسوح ضوئياً - تم التجهيز كمسودة',
+                  statusText: 'فشل استخراج النص من الملف',
                   isExpanded: true,
-                  isScanned: !knownFallback,
-                  error: undefined,
+                  isScanned: false,
+                  error: errMsg,
                 }
               : item
           )
         );
+        setBatchErrorMessage(`تعذر استخراج النص من الملف "${nextItem.fileName}": ${errMsg}`);
       } finally {
         // Fast 50ms pacing delay between batch files for immediate processing
         await new Promise((resolve) => setTimeout(resolve, 50));
@@ -2736,7 +2719,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ currentAdmin, onLawsUp
     }
   };
 
-  // Submit all ready laws to knowledge base at once
+  // Submit all ready laws to knowledge base with verified server/Firestore persistence
   const handleBatchSubmit = async () => {
     const readyLaws = queuedLaws.filter((l) => l.status === 'ready' && l.content.trim());
     if (readyLaws.length === 0) {
@@ -2764,23 +2747,18 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ currentAdmin, onLawsUp
       return;
     }
 
-    if (nonDuplicateReadyLaws.length < readyLaws.length) {
-      const skippedCount = readyLaws.length - nonDuplicateReadyLaws.length;
-      console.warn(`[Batch Submit] Skipping ${skippedCount} duplicate laws.`);
-    }
-
     setIsSubmittingBatch(true);
     setBatchErrorMessage(null);
     setBatchSuccessMessage(null);
 
     try {
-      const allSavedLaws: Law[] = nonDuplicateReadyLaws.map((item, idx) => {
+      const pairList = nonDuplicateReadyLaws.map((item, idx) => {
         const cleanCat =
           item.category && item.category !== '__add_new__'
             ? item.category.trim()
             : categories[0]?.name || 'جمارك';
 
-        return {
+        const lawObj: Law = {
           id: 'law-' + (Date.now() + idx) + '-' + Math.random().toString(36).substring(2, 6),
           title: item.title.trim(),
           category: cleanCat,
@@ -2791,55 +2769,124 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ currentAdmin, onLawsUp
           createdAt: new Date().toISOString(),
           updatedAt: new Date().toISOString(),
         };
+
+        return { queueId: item.id, fileSize: item.file ? item.file.size : 100 * 1024, law: lawObj };
       });
 
-      // 1. Instantly update local knowledge base state & clear queue for instant UI response
-      setLaws((prev) => [...allSavedLaws, ...prev.filter((p) => !allSavedLaws.some((cp) => cp.id === p.id))]);
-      setQueuedLaws([]);
+      const allSavedLaws = pairList.map((p) => p.law);
+      const savedLawIds = new Set<string>();
+      const apiErrors: string[] = [];
 
-      // 2. Update local storage backup immediately
+      // Chunk API batch calls to <= ~2 MB JSON per request so large files never hit payload limits
+      const chunks: Law[][] = [];
+      let currentChunk: Law[] = [];
+      let currentChunkBytes = 0;
+      const MAX_API_BATCH_BYTES = 2 * 1024 * 1024;
+
+      for (const law of allSavedLaws) {
+        const approxBytes = new TextEncoder().encode(JSON.stringify(law)).length;
+        if (currentChunk.length > 0 && currentChunkBytes + approxBytes > MAX_API_BATCH_BYTES) {
+          chunks.push(currentChunk);
+          currentChunk = [];
+          currentChunkBytes = 0;
+        }
+        currentChunk.push(law);
+        currentChunkBytes += approxBytes;
+      }
+      if (currentChunk.length > 0) chunks.push(currentChunk);
+
+      // 1. Persist via backend API (and await actual response)
+      for (const chunk of chunks) {
+        try {
+          const res = await fetch('/api/laws/batch', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ laws: chunk }),
+          });
+          const result = await safeFetchJson<{ laws?: Law[]; error?: string }>(res);
+          if (result.ok && result.data && Array.isArray(result.data.laws)) {
+            result.data.laws.forEach((l) => savedLawIds.add(l.id));
+          } else {
+            apiErrors.push(result.error || `HTTP ${res.status}`);
+          }
+        } catch (netErr: any) {
+          apiErrors.push(netErr?.message || 'تعذر الاتصال بالخادم');
+        }
+      }
+
+      // 2. Fallback to direct Firestore for any laws not confirmed saved by the server
+      const remainingForFirestore = allSavedLaws.filter((l) => !savedLawIds.has(l.id));
+      if (remainingForFirestore.length > 0) {
+        try {
+          const fsResult = await directSaveLawsBatchToFirestore(remainingForFirestore);
+          fsResult.success.forEach((l) => savedLawIds.add(l.id));
+        } catch (fsErr: any) {
+          apiErrors.push(fsErr?.message || 'تعذر الحفظ في السحابة');
+        }
+      }
+
+      const persistedPairs = pairList.filter((p) => savedLawIds.has(p.law.id));
+      const persistedLaws = persistedPairs.map((p) => p.law);
+
+      if (persistedLaws.length === 0) {
+        setBatchErrorMessage(
+          `فشل حفظ القوانين في قاعدة البيانات: ${apiErrors[0] || 'يرجى التحقق من الاتصال والمحاولة مجدداً.'}`
+        );
+        return;
+      }
+
+      // 3. Update local knowledge base state & remove only persisted items from queue
+      const persistedQueueIds = new Set(persistedPairs.map((p) => p.queueId));
+      setLaws((prev) => [
+        ...persistedLaws,
+        ...prev.filter((p) => !persistedLaws.some((cp) => cp.id === p.id)),
+      ]);
+      setQueuedLaws((prev) => prev.filter((q) => !persistedQueueIds.has(q.id)));
+
+      // 4. Update local storage backup safely (store lightweight metadata if huge)
       try {
-        const updatedLawsList = [...allSavedLaws, ...laws];
+        const updatedLawsList = [...persistedLaws, ...laws];
         localStorage.setItem('sanad_cached_laws', JSON.stringify(updatedLawsList));
-      } catch (e) {}
+      } catch {
+        try {
+          const lightweight = [...persistedLaws, ...laws].map((l) => ({ ...l, content: '' }));
+          localStorage.setItem('sanad_cached_laws', JSON.stringify(lightweight));
+        } catch {}
+      }
 
-      // 3. Persist to API and Firestore in parallel
-      Promise.allSettled([
-        fetch('/api/laws/batch', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ laws: allSavedLaws }),
-        }),
-        directSaveLawsBatchToFirestore(allSavedLaws),
-      ]).then(() => {
-        notifySync('laws');
-      });
-
-      // 4. Update daily quota stats
+      // 5. Update daily quota stats
       try {
         const currentData = getAdminLocalTodayData();
-        const currentCount = currentData.count + allSavedLaws.length;
-        const addedBytes = nonDuplicateReadyLaws.reduce((acc, l) => acc + (l.file ? l.file.size : 100 * 1024), 0);
+        const currentCount = currentData.count + persistedLaws.length;
+        const addedBytes = persistedPairs.reduce((acc, p) => acc + p.fileSize, 0);
         const currentBytes = currentData.totalBytes + addedBytes;
         localStorage.setItem(
           'sanad_admin_daily_uploads',
           JSON.stringify({ date: adminTodayDateStr, count: currentCount, totalBytes: currentBytes })
         );
-      } catch (e) {}
-
-      setBatchSuccessMessage(
-        `تمت بنجاح إضافة ${allSavedLaws.length} تشريعات وقوانين إلى قاعدة المعرفة وتحديث مستشار الذكاء الاصطناعي فورياً!`
-      );
+      } catch {}
 
       notifySync('laws');
+      if (onLawsUpdated) onLawsUpdated();
+
+      if (persistedLaws.length < allSavedLaws.length) {
+        const failedCount = allSavedLaws.length - persistedLaws.length;
+        setBatchSuccessMessage(`تم حفظ ${persistedLaws.length} تشريعات بنجاح.`);
+        setBatchErrorMessage(`تعذر حفظ ${failedCount} ملفات وبقيت في قائمة الانتظار لإعادة المحاولة.`);
+      } else {
+        setBatchSuccessMessage(
+          `تمت بنجاح إضافة ${persistedLaws.length} تشريعات وقوانين إلى قاعدة المعرفة وتحديث مستشار الذكاء الاصطناعي فورياً!`
+        );
+      }
 
       setTimeout(() => {
         setBatchSuccessMessage(null);
       }, 7000);
     } catch (err: any) {
       console.error('Batch save error:', err);
-      notifySync('laws');
-      setBatchSuccessMessage('تمت معالجة القوانين وحفظها في قاعدة المعرفة بنجاح.');
+      setBatchErrorMessage(
+        `حدث خطأ أثناء حفظ التشريعات: ${err?.message || 'يرجى المحاولة مجدداً'}`
+      );
     } finally {
       setIsSubmittingBatch(false);
     }
@@ -2939,19 +2986,15 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ currentAdmin, onLawsUp
         console.warn('Failed to fetch full law content from API:', e);
       }
       
-      // Fallback to direct Firestore
+      // Fallback to direct Firestore by ID (with full chunk reassembly)
       try {
-        const { directFetchLawsFromFirestore } = await import('../services/clientFirestore');
-        // We could write a directFetchLawFromFirestore(id), but for now if laws are few it's fine,
-        // Actually since we don't have directFetchLawFromFirestore(id) let's just do:
-        const dbLaws = await directFetchLawsFromFirestore();
-        const found = dbLaws.find(l => l.id === law.id);
+        const found = await directFetchLawByIdFromFirestore(law.id);
         if (found && found.content) {
           setEditContent(found.content);
         } else {
           setEditContent('');
         }
-      } catch (err) {
+      } catch {
         setEditContent('');
       }
     } else {
