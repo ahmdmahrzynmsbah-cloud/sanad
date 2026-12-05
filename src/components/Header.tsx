@@ -149,52 +149,47 @@ export const Header: React.FC<HeaderProps> = ({
   };
 
   return (
-    <header className="bg-[#0b1f1a]/95 text-white border-b border-[#183d33] sticky top-0 z-50 shadow-xs backdrop-blur-md shrink-0 w-full">
+    <header className="bg-[#0b1f1a]/95 text-white border-b border-[#183d33] sticky top-0 z-50 shadow-md backdrop-blur-md shrink-0 w-full">
       {/* Main Header Container */}
-      <div className="max-w-7xl mx-auto px-3 sm:px-6 lg:px-8 py-2.5">
-        <div className="flex items-center justify-between gap-2 relative">
+      <div className="max-w-[1440px] mx-auto px-4 sm:px-6 lg:px-8 py-3.5">
+        <div className="flex items-center justify-between gap-3 sm:gap-4 relative">
           {/* Logo & Official Branding */}
-          <div className="flex-1 flex items-center justify-start min-w-0 z-10">
+          <div className="flex items-center justify-start min-w-0 z-15 shrink-0">
             <div
               onClick={() => handleNav('home')}
-              className="flex items-center gap-2.5 sm:gap-3 cursor-pointer group min-w-0"
+              className="flex items-center gap-3 cursor-pointer group min-w-0"
               title={systemName}
             >
-              <div className="w-9 h-9 sm:w-10 sm:h-10 rounded-xl bg-gradient-to-br from-[#163a30] to-[#0d2620] border border-[#235748] flex items-center justify-center shadow-inner overflow-hidden shrink-0 group-hover:border-[#d4af37]/60 transition-colors">
+              <div className="w-10 h-10 sm:w-11 sm:h-11 rounded-2xl bg-gradient-to-br from-[#163a30] to-[#0d2620] border border-[#235748] flex items-center justify-center shadow-inner overflow-hidden shrink-0 group-hover:border-[#d4af37]/70 transition-colors">
                 {renderIcon()}
               </div>
-              <div className="min-w-0 truncate">
-                <div className="flex items-center gap-1.5 flex-wrap">
-                  <h1 className="text-sm sm:text-base font-bold tracking-tight text-white flex items-center gap-1.5 group-hover:text-emerald-300 transition-colors truncate">
+              <div className="min-w-0">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <h1 className="text-sm sm:text-base font-bold tracking-tight text-white flex items-center gap-2 group-hover:text-emerald-300 transition-colors truncate">
                     <span className="truncate">{systemName}</span>
                     {systemBadge && (
-                      <span className="text-[10px] font-semibold bg-emerald-500/15 text-emerald-300 px-1.5 py-0.2 rounded border border-emerald-500/25 shrink-0">
+                      <span className="text-[10px] sm:text-xs font-semibold bg-emerald-500/15 text-emerald-300 px-2 py-0.5 rounded-md border border-emerald-500/30 shrink-0">
                         {systemBadge}
                       </span>
                     )}
                   </h1>
                 </div>
-                {systemSubtitle && (
-                  <p className="text-[10px] sm:text-[11px] text-slate-300/80 font-light truncate max-w-[200px] sm:max-w-md hidden xs:block">
-                    {systemSubtitle}
-                  </p>
-                )}
               </div>
             </div>
           </div>
 
-          {/* Center Navigation Controls */}
-          <nav aria-label="التنقل الرئيسي" className="hidden xl:flex items-center justify-center gap-1.5 2xl:gap-2">
+          {/* Center Navigation Controls (Visible on 2xl+ ultra wide screens) */}
+          <nav aria-label="التنقل الرئيسي" className="hidden 2xl:flex items-center justify-center gap-2 mx-2">
             <button
               id="header-nav-home-btn"
               onClick={() => handleNav('home')}
-              className={`px-3 py-1.5 rounded-xl text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer whitespace-nowrap shrink-0 ${
+              className={`px-3 py-2 rounded-xl text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer whitespace-nowrap shrink-0 shadow-2xs ${
                 activeView === 'home'
-                  ? 'bg-emerald-600 text-white shadow-xs'
+                  ? 'bg-emerald-600 text-white shadow-xs scale-105'
                   : 'bg-white/5 text-slate-200 hover:bg-white/10 hover:text-white border border-white/10'
               }`}
             >
-              <Home className="w-3.5 h-3.5 shrink-0" />
+              <Home className="w-4 h-4 shrink-0" />
               <span>الرئيسية</span>
             </button>
 
@@ -202,13 +197,13 @@ export const Header: React.FC<HeaderProps> = ({
               <button
                 id="header-nav-chat-btn"
                 onClick={() => handleNav('chat')}
-                className={`px-3 py-1.5 rounded-xl text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer whitespace-nowrap shrink-0 ${
+                className={`px-3 py-2 rounded-xl text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer whitespace-nowrap shrink-0 shadow-2xs ${
                   activeView === 'chat'
-                    ? 'bg-emerald-600 text-white shadow-xs'
+                    ? 'bg-emerald-600 text-white shadow-xs scale-105'
                     : 'bg-white/5 text-slate-200 hover:bg-white/10 hover:text-white border border-white/10'
                 }`}
               >
-                <MessageSquare className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                <MessageSquare className="w-4 h-4 text-emerald-400 shrink-0" />
                 <span>المستشار الذكي</span>
               </button>
             )}
@@ -216,148 +211,98 @@ export const Header: React.FC<HeaderProps> = ({
             <button
               id="header-nav-plans-btn"
               onClick={handleNavToPlans}
-              className={`px-3 py-1.5 rounded-xl text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer whitespace-nowrap shrink-0 ${
+              className={`px-3 py-2 rounded-xl text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer whitespace-nowrap shrink-0 shadow-2xs ${
                 activeView === 'plans'
-                  ? 'bg-emerald-600 text-white shadow-xs'
+                  ? 'bg-emerald-600 text-white shadow-xs scale-105'
                   : 'bg-white/5 text-slate-200 hover:bg-white/10 hover:text-white border border-white/10'
               }`}
               title="خطط وباقات الاشتراك"
             >
-              <CreditCard className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+              <CreditCard className="w-4 h-4 text-emerald-400 shrink-0" />
               <span>خطط الاشتراك</span>
-            </button>
-
-            <button
-              id="header-nav-supervisors-btn"
-              onClick={() => handleNav('supervisors')}
-              className={`px-3 py-1.5 rounded-xl text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer whitespace-nowrap shrink-0 ${
-                activeView === 'supervisors'
-                  ? 'bg-emerald-600 text-white shadow-xs'
-                  : 'bg-white/5 text-slate-200 hover:bg-white/10 hover:text-white border border-white/10'
-              }`}
-            >
-              <Users className="w-3.5 h-3.5 shrink-0" />
-              <span>المشرفين</span>
-            </button>
-
-            <button
-              id="header-nav-related-sites-btn"
-              onClick={() => handleNav('related-sites')}
-              className={`px-3 py-1.5 rounded-xl text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer whitespace-nowrap shrink-0 ${
-                activeView === 'related-sites'
-                  ? 'bg-emerald-600 text-white shadow-xs'
-                  : 'bg-white/5 text-slate-200 hover:bg-white/10 hover:text-white border border-white/10'
-              }`}
-            >
-              <Globe className="w-3.5 h-3.5 shrink-0" />
-              <span>مواقع ذات صلة</span>
             </button>
 
             <button
               id="header-nav-professionals-btn"
               onClick={() => handleNav('professionals-directory')}
-              className={`px-3 py-1.5 rounded-xl text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer whitespace-nowrap shrink-0 ${
+              className={`px-3 py-2 rounded-xl text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer whitespace-nowrap shrink-0 shadow-2xs ${
                 activeView === 'professionals-directory'
-                  ? 'bg-emerald-600 text-white shadow-xs'
+                  ? 'bg-emerald-600 text-white shadow-xs scale-105'
                   : 'bg-white/5 text-slate-200 hover:bg-white/10 hover:text-white border border-white/10'
               }`}
-              title="دليل المحاسبين والمدققين ومكاتب المحاسبة والتدقيق"
+              title="الدليل المهني"
             >
-              <Briefcase className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+              <Briefcase className="w-4 h-4 text-emerald-400 shrink-0" />
               <span>الدليل المهني</span>
             </button>
 
-            {/* Quick Links: Partners, Vision, Contact (with Responsive More Dropdown) */}
-            <div className="hidden 2xl:flex items-center gap-1.5">
-              <button
-                id="header-nav-partners-btn"
-                onClick={() => handleNav('partners')}
-                className={`px-3 py-1.5 rounded-xl text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer whitespace-nowrap shrink-0 ${
-                  activeView === 'partners'
-                    ? 'bg-emerald-600 text-white shadow-xs'
-                    : 'bg-white/5 text-slate-200 hover:bg-white/10 hover:text-white border border-white/10'
-                }`}
-              >
-                <Handshake className="w-3.5 h-3.5 text-slate-300 shrink-0" />
-                <span>شركاؤنا</span>
-              </button>
-
-              <button
-                id="header-nav-about-btn"
-                onClick={() => handleNav('about')}
-                className={`px-3 py-1.5 rounded-xl text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer whitespace-nowrap shrink-0 ${
-                  activeView === 'about'
-                    ? 'bg-emerald-600 text-white shadow-xs'
-                    : 'bg-white/5 text-slate-200 hover:bg-white/10 hover:text-white border border-white/10'
-                }`}
-                title="الرؤية والرسالة"
-              >
-                <Eye className="w-3.5 h-3.5 text-slate-300 shrink-0" />
-                <span>الرؤية</span>
-              </button>
-
-              <button
-                id="header-nav-contact-btn"
-                onClick={() => handleNav('contact')}
-                className={`px-3 py-1.5 rounded-xl text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer whitespace-nowrap shrink-0 ${
-                  activeView === 'contact'
-                    ? 'bg-emerald-600 text-white shadow-xs'
-                    : 'bg-white/5 text-slate-200 hover:bg-white/10 hover:text-white border border-white/10'
-                }`}
-                title="اتصل بنا وتواصل مباشر"
-              >
-                <PhoneCall className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-                <span>اتصل بنا</span>
-              </button>
-            </div>
-
-            {/* "More" Dropdown Menu on Screens between xl and 2xl */}
-            <div className="relative 2xl:hidden">
+            {/* "More" Dropdown Menu for Secondary Navigation Links */}
+            <div className="relative">
               <button
                 id="header-nav-more-btn"
                 onClick={() => setIsMoreMenuOpen((prev) => !prev)}
-                className={`px-3 py-1.5 rounded-xl text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer whitespace-nowrap shrink-0 ${
-                  isMoreMenuOpen || ['partners', 'about', 'contact'].includes(activeView)
+                className={`px-3 py-2 rounded-xl text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer whitespace-nowrap shrink-0 ${
+                  isMoreMenuOpen || ['supervisors', 'related-sites', 'partners', 'about', 'contact'].includes(activeView)
                     ? 'bg-emerald-600 text-white shadow-xs'
                     : 'bg-white/5 text-slate-200 hover:bg-white/10 hover:text-white border border-white/10'
                 }`}
               >
-                <span>المزيد</span>
+                <span>أقسام إضافية</span>
                 <ChevronDown className={`w-3.5 h-3.5 transition-transform duration-200 ${isMoreMenuOpen ? 'rotate-180' : ''}`} />
               </button>
 
               {isMoreMenuOpen && (
                 <div
-                  className="absolute left-0 mt-2 w-44 rounded-xl bg-[#0c221c] border border-emerald-800/60 shadow-xl py-1.5 z-50 animate-in fade-in zoom-in-95 duration-150 text-right"
+                  className="absolute left-0 mt-2 w-52 rounded-2xl bg-[#0c221c] border border-emerald-800/60 shadow-2xl py-2.5 z-50 animate-in fade-in zoom-in-95 duration-150 text-right"
                   onClick={() => setIsMoreMenuOpen(false)}
                 >
                   <button
+                    onClick={() => handleNav('supervisors')}
+                    className={`w-full px-4 py-2.5 text-xs font-bold flex items-center gap-2.5 hover:bg-white/10 transition-colors ${
+                      activeView === 'supervisors' ? 'text-emerald-400 bg-white/5' : 'text-slate-200'
+                    }`}
+                  >
+                    <Users className="w-4 h-4 text-emerald-300" />
+                    <span>هيئة المشرفين</span>
+                  </button>
+
+                  <button
+                    onClick={() => handleNav('related-sites')}
+                    className={`w-full px-4 py-2.5 text-xs font-bold flex items-center gap-2.5 hover:bg-white/10 transition-colors ${
+                      activeView === 'related-sites' ? 'text-emerald-400 bg-white/5' : 'text-slate-200'
+                    }`}
+                  >
+                    <Globe className="w-4 h-4 text-emerald-300" />
+                    <span>مواقع ذات صلة</span>
+                  </button>
+
+                  <button
                     onClick={() => handleNav('partners')}
-                    className={`w-full px-3.5 py-2 text-xs font-bold flex items-center gap-2 hover:bg-white/10 transition-colors ${
+                    className={`w-full px-4 py-2.5 text-xs font-bold flex items-center gap-2.5 hover:bg-white/10 transition-colors ${
                       activeView === 'partners' ? 'text-emerald-400 bg-white/5' : 'text-slate-200'
                     }`}
                   >
-                    <Handshake className="w-3.5 h-3.5 text-slate-300" />
+                    <Handshake className="w-4 h-4 text-[#d4af37]" />
                     <span>شركاؤنا</span>
                   </button>
 
                   <button
                     onClick={() => handleNav('about')}
-                    className={`w-full px-3.5 py-2 text-xs font-bold flex items-center gap-2 hover:bg-white/10 transition-colors ${
+                    className={`w-full px-4 py-2.5 text-xs font-bold flex items-center gap-2.5 hover:bg-white/10 transition-colors ${
                       activeView === 'about' ? 'text-emerald-400 bg-white/5' : 'text-slate-200'
                     }`}
                   >
-                    <Eye className="w-3.5 h-3.5 text-slate-300" />
+                    <Eye className="w-4 h-4 text-slate-300" />
                     <span>الرؤية والرسالة</span>
                   </button>
 
                   <button
                     onClick={() => handleNav('contact')}
-                    className={`w-full px-3.5 py-2 text-xs font-bold flex items-center gap-2 hover:bg-white/10 transition-colors ${
+                    className={`w-full px-4 py-2.5 text-xs font-bold flex items-center gap-2.5 hover:bg-white/10 transition-colors ${
                       activeView === 'contact' ? 'text-emerald-400 bg-white/5' : 'text-slate-200'
                     }`}
                   >
-                    <PhoneCall className="w-3.5 h-3.5 text-emerald-400" />
+                    <PhoneCall className="w-4 h-4 text-emerald-400" />
                     <span>اتصل بنا</span>
                   </button>
                 </div>
@@ -467,7 +412,7 @@ export const Header: React.FC<HeaderProps> = ({
             </div>
 
             {/* Tablet & Mobile Menu Toggle */}
-            <div className="flex items-center gap-1.5 xl:hidden">
+            <div className="flex items-center gap-1.5 2xl:hidden">
               <button
                 id="mobile-menu-toggle-btn"
                 type="button"
@@ -484,7 +429,7 @@ export const Header: React.FC<HeaderProps> = ({
 
       {/* Mobile & Tablet Drawer Navigation Menu */}
       {isMobileMenuOpen && (
-        <div className="xl:hidden border-t border-[#1d473a] bg-[#0c221c] animate-in slide-in-from-top-2 duration-200 px-4 py-4 space-y-3 shadow-2xl max-h-[calc(100vh-64px)] overflow-y-auto overscroll-contain touch-scroll">
+        <div className="2xl:hidden border-t border-[#1d473a] bg-[#0c221c] animate-in slide-in-from-top-2 duration-200 px-4 py-4 space-y-3 shadow-2xl max-h-[calc(100vh-64px)] overflow-y-auto overscroll-contain touch-scroll">
           {/* User Status Card (if logged in) */}
           {currentUser && (
             <div className="bg-[#14362b] border border-[#235b48] rounded-2xl p-3.5 flex items-center justify-between gap-3">
