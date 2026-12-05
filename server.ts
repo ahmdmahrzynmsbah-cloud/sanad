@@ -90,6 +90,8 @@ import {
   fetchReferenceEvaluationsFromFirestore,
   fetchReferenceStatsFromFirestore,
   deleteReferenceEvaluationFromFirestore,
+  fetchAdminCredentialsFromFirestore,
+  saveAdminCredentialsToFirestore,
   onDatabaseChange,
   isQuotaExceeded,
 } from './server/firestore.ts';
@@ -107,6 +109,11 @@ import type {
 } from './server/firestore.ts';
 import { normalizeAuthIdentifier, isMatchingUser } from './src/utils/authUtils.ts';
 import { normalizeAndFixArabicText, isMojibakeText } from './src/utils/arabicText.ts';
+import {
+  hashAdminPassword,
+  verifyAdminPassword,
+  type StoredAdminCredentials,
+} from './src/utils/adminCredentials.ts';
 
 dotenv.config();
 
@@ -710,6 +717,7 @@ interface DBData {
   conversations?: any[];
   referenceEvaluations?: any[];
   referenceStats?: Record<string, any>;
+  adminCredentials?: StoredAdminCredentials;
 }
 
 const INITIAL_LAWS: StoredLaw[] = [];
@@ -1216,13 +1224,27 @@ async function syncWithFirestore() {
       db.partners || DEFAULT_PARTNERS
     ).catch((e) => console.warn('Seeding notice:', e));
 
-    // Attempt critical settings & users fetch first
-    const [cloudSettings, cloudUsers] = await Promise.all([
+    // Attempt critical settings, admin credentials & users fetch first
+    const [cloudSettings, cloudUsers, cloudAdminCreds] = await Promise.all([
       fetchSettingsFromFirestore().catch(() => null),
       fetchUsersFromFirestore().catch(() => null),
+      fetchAdminCredentialsFromFirestore().catch(() => null),
     ]);
 
     let changed = false;
+
+    if (cloudAdminCreds && cloudAdminCreds.passwordHash && cloudAdminCreds.salt) {
+      if (
+        !db.adminCredentials ||
+        !db.adminCredentials.updatedAt ||
+        new Date(cloudAdminCreds.updatedAt).getTime() >= new Date(db.adminCredentials.updatedAt).getTime()
+      ) {
+        db.adminCredentials = cloudAdminCreds;
+        changed = true;
+      }
+    } else if (db.adminCredentials && db.adminCredentials.passwordHash && db.adminCredentials.salt) {
+      saveAdminCredentialsToFirestore(db.adminCredentials).catch(() => {});
+    }
 
     if (cloudSettings) {
       db.settings = {
@@ -1426,11 +1448,53 @@ app.post('/api/admin/sync-all', async (req, res, next) => {
   }
 });
 
-// Fixed Admin credentials
+// Default Admin credentials (overridden once changed via Admin Settings)
 const ADMIN_CREDENTIALS = {
   username: 'admin',
-  password: 'admin123',
+  password: process.env.ADMIN_PASSWORD || 'admin123',
 };
+
+async function getActiveAdminCredentials(): Promise<StoredAdminCredentials | null> {
+  if (db.adminCredentials && db.adminCredentials.passwordHash && db.adminCredentials.salt) {
+    return db.adminCredentials;
+  }
+
+  try {
+    const diskPath = path.join(process.cwd(), 'data', 'db.json');
+    if (fs.existsSync(diskPath)) {
+      const diskData = JSON.parse(fs.readFileSync(diskPath, 'utf-8'));
+      if (diskData?.adminCredentials?.passwordHash && diskData?.adminCredentials?.salt) {
+        db.adminCredentials = diskData.adminCredentials;
+        return diskData.adminCredentials;
+      }
+    }
+  } catch (diskErr) {
+    console.warn('Disk admin credentials check notice:', diskErr);
+  }
+
+  if (!isQuotaExceeded()) {
+    try {
+      const cloudCreds = await Promise.race([
+        fetchAdminCredentialsFromFirestore(),
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), 1500)),
+      ]);
+      if (cloudCreds && cloudCreds.passwordHash && cloudCreds.salt) {
+        db.adminCredentials = cloudCreds;
+        saveDB('system_settings');
+        return cloudCreds;
+      }
+    } catch (fsErr) {
+      console.warn('Firestore admin credentials check notice:', fsErr);
+    }
+  }
+
+  return null;
+}
+
+async function verifyMainAdminPassword(candidatePassword: string): Promise<boolean> {
+  const activeCreds = await getActiveAdminCredentials();
+  return verifyAdminPassword(candidatePassword, activeCreds, ADMIN_CREDENTIALS.password);
+}
 
 // Initialize Gemini Client
 let geminiClient: GoogleGenAI | null = null;
@@ -1617,10 +1681,13 @@ app.post('/api/auth/login', async (req, res) => {
     // 0. Check main admin credentials directly in standard login
     const cleanAdminCheck = rawUsername.toLowerCase().replace(/[@#]/g, '');
     if (
-      (cleanAdminCheck === ADMIN_CREDENTIALS.username.toLowerCase() ||
-       rawUsername.toLowerCase() === ADMIN_CREDENTIALS.username.toLowerCase()) &&
-      rawPassword === ADMIN_CREDENTIALS.password
+      cleanAdminCheck === ADMIN_CREDENTIALS.username.toLowerCase() ||
+      rawUsername.toLowerCase() === ADMIN_CREDENTIALS.username.toLowerCase()
     ) {
+      const isValidAdmin = await verifyMainAdminPassword(rawPassword);
+      if (!isValidAdmin) {
+        return res.status(401).json({ error: 'بيانات الدخول أو كلمة المرور غير صحيحة' });
+      }
       const adminSafeUser = {
         id: 'admin_master',
         username: ADMIN_CREDENTIALS.username,
@@ -1815,47 +1882,115 @@ app.post('/api/auth/reset-password', async (req, res) => {
   }
 });
 
-// Fixed Admin Login
-app.post('/api/admin/login', (req, res) => {
-  const { username, password } = req.body;
-  if (!username || !password) {
-    return res.status(400).json({ error: 'يرجى إدخال اسم المستخدم وكلمة المرور' });
-  }
+// Admin & Supervisor Login
+app.post('/api/admin/login', async (req, res) => {
+  try {
+    const { username, password } = req.body || {};
+    if (!username || !password) {
+      return res.status(400).json({ error: 'يرجى إدخال اسم المستخدم وكلمة المرور' });
+    }
 
-  // Check main admin
-  if (
-    username.trim() === ADMIN_CREDENTIALS.username &&
-    password === ADMIN_CREDENTIALS.password
-  ) {
-    return res.json({
-      message: 'تم تسجيل دخول المسؤول بنجاح',
-      admin: {
-        username: ADMIN_CREDENTIALS.username,
-        role: 'admin',
-      },
-    });
-  }
+    const cleanUser = String(username).trim().toLowerCase();
+    const rawPass = String(password).trim();
 
-  // Check supervisors
-  if (db.users) {
-    const supervisor = db.users.find(u => 
-      u.role === 'supervisor' && 
-      u.username.toLowerCase() === username.trim().toLowerCase() && 
-      u.password === password
-    );
-    if (supervisor) {
+    // Check main admin
+    if (cleanUser === ADMIN_CREDENTIALS.username.toLowerCase()) {
+      const isValidAdmin = await verifyMainAdminPassword(rawPass);
+      if (!isValidAdmin) {
+        return res.status(401).json({ error: 'بيانات اعتماد المسؤول أو المشرف غير صحيحة' });
+      }
       return res.json({
-        message: 'تم تسجيل دخول المشرف بنجاح',
+        message: 'تم تسجيل دخول المسؤول بنجاح',
         admin: {
-          username: supervisor.username,
-          role: 'supervisor',
-          fullName: supervisor.fullName
+          username: ADMIN_CREDENTIALS.username,
+          role: 'admin',
         },
       });
     }
-  }
 
-  return res.status(401).json({ error: 'بيانات اعتماد المسؤول أو المشرف غير صحيحة' });
+    // Check supervisors
+    if (db.users) {
+      const supervisor = db.users.find(u =>
+        u.role === 'supervisor' &&
+        u.username.toLowerCase() === cleanUser &&
+        u.password === rawPass
+      );
+      if (supervisor) {
+        return res.json({
+          message: 'تم تسجيل دخول المشرف بنجاح',
+          admin: {
+            username: supervisor.username,
+            role: 'supervisor',
+            fullName: supervisor.fullName
+          },
+        });
+      }
+    }
+
+    return res.status(401).json({ error: 'بيانات اعتماد المسؤول أو المشرف غير صحيحة' });
+  } catch (err: any) {
+    console.error('Admin login error:', err);
+    return res.status(500).json({ error: 'حدث خطأ أثناء التحقق من بيانات الدخول' });
+  }
+});
+
+// Change Main Admin Password (from Admin Settings)
+app.post('/api/admin/change-password', async (req, res) => {
+  try {
+    const roleHeader = String(req.headers['x-admin-role'] || '').trim().toLowerCase();
+    if (roleHeader === 'supervisor') {
+      return res.status(403).json({ error: 'هذه الصلاحية مخصصة لمسؤول النظام العام فقط' });
+    }
+
+    const { currentPassword, newPassword, confirmPassword } = req.body || {};
+    const curPass = String(currentPassword ?? '').trim();
+    const nextPass = String(newPassword ?? '').trim();
+    const confPass = confirmPassword !== undefined ? String(confirmPassword).trim() : nextPass;
+
+    if (!curPass) {
+      return res.status(400).json({ error: 'يرجى إدخال كلمة المرور الحالية' });
+    }
+    if (!nextPass || nextPass.length < 6) {
+      return res.status(400).json({ error: 'يجب ألا تقل كلمة المرور الجديدة عن 6 أحرف أو أرقام' });
+    }
+    if (nextPass !== confPass) {
+      return res.status(400).json({ error: 'كلمة المرور الجديدة وتأكيدها غير متطابقين' });
+    }
+
+    const isCurrentValid = await verifyMainAdminPassword(curPass);
+    if (!isCurrentValid) {
+      return res.status(401).json({ error: 'كلمة المرور الحالية غير صحيحة' });
+    }
+
+    const { passwordHash, salt, iterations } = await hashAdminPassword(nextPass);
+    const updatedCreds: StoredAdminCredentials = {
+      username: ADMIN_CREDENTIALS.username,
+      passwordHash,
+      salt,
+      iterations,
+      updatedAt: new Date().toISOString(),
+    };
+
+    db.adminCredentials = updatedCreds;
+    saveDB('system_settings');
+
+    try {
+      await Promise.race([
+        saveAdminCredentialsToFirestore(updatedCreds),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('Firestore save timed out')), 4000)),
+      ]);
+    } catch (fsErr) {
+      console.warn('Firestore admin credentials sync notice:', fsErr);
+    }
+
+    return res.json({
+      success: true,
+      message: 'تم تغيير كلمة مرور مسؤول النظام وحفظها سحابياً بنجاح.',
+    });
+  } catch (err: any) {
+    console.error('Change admin password error:', err);
+    return res.status(500).json({ error: 'حدث خطأ في الخادم أثناء تحديث كلمة المرور' });
+  }
 });
 
 // Public System Branding & Founder Endpoint

@@ -126,34 +126,6 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     }
 
     const targetIdentifier = cleanUsername || raw;
-    const normalizedTarget = targetIdentifier.trim().toLowerCase();
-
-    // Check direct Admin credentials (admin / admin123)
-    if (
-      (normalizedTarget === 'admin' || normalizedTarget.replace(/[@#]/g, '') === 'admin') &&
-      pass === 'admin123'
-    ) {
-      const adminUser: User = {
-        id: 'admin_master',
-        username: 'admin',
-        fullName: 'مسؤول النظام العام',
-        phone: '',
-        role: 'admin',
-        status: 'approved',
-        createdAt: new Date().toISOString(),
-        isSubscribed: true,
-        subscriptionStatus: 'active',
-      };
-      try {
-        localStorage.setItem('pal_tax_user', JSON.stringify(adminUser));
-        localStorage.setItem(
-          'pal_tax_admin',
-          JSON.stringify({ username: 'admin', role: 'admin', fullName: 'مسؤول النظام العام' })
-        );
-      } catch {}
-      onLoginSuccess(adminUser);
-      return;
-    }
 
     setLoading(true);
     try {

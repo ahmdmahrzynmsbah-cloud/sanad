@@ -4,6 +4,7 @@ import { initializeApp, getApps, getApp } from 'firebase/app';
 import {
   getFirestore,
   collection,
+  getDoc,
   getDocs,
   doc,
   setDoc as firebaseSetDoc,
@@ -15,6 +16,7 @@ import {
   DocumentReference,
   setLogLevel,
 } from 'firebase/firestore';
+import type { StoredAdminCredentials } from '../src/utils/adminCredentials.ts';
 
 // Suppress internal Firestore connection state logs such as idle stream disconnects
 try {
@@ -393,6 +395,49 @@ export async function saveSettingsToFirestore(settings: StoredSettings): Promise
     return true;
   } catch (err) {
     handleFirestoreError('saveSettingsToFirestore', err);
+    return false;
+  }
+}
+
+export async function fetchAdminCredentialsFromFirestore(): Promise<StoredAdminCredentials | null> {
+  if (isQuotaExceeded()) return null;
+  const db = initFirestore();
+  if (!db) return null;
+
+  try {
+    const credRef = doc(db, 'system_settings', 'admin_credentials');
+    const snap = await getDoc(credRef);
+    if (!snap.exists()) {
+      return null;
+    }
+    const data = snap.data() as StoredAdminCredentials;
+    if (data && data.passwordHash && data.salt) {
+      return data;
+    }
+    return null;
+  } catch (err) {
+    handleFirestoreError('fetchAdminCredentialsFromFirestore', err);
+    return null;
+  }
+}
+
+export async function saveAdminCredentialsToFirestore(creds: StoredAdminCredentials): Promise<boolean> {
+  if (isQuotaExceeded()) return false;
+  const db = initFirestore();
+  if (!db) return false;
+
+  try {
+    const credRef = doc(db, 'system_settings', 'admin_credentials');
+    await setDoc(credRef, {
+      username: creds.username || 'admin',
+      passwordHash: creds.passwordHash,
+      salt: creds.salt,
+      iterations: creds.iterations || 100000,
+      updatedAt: creds.updatedAt || new Date().toISOString(),
+    });
+    return true;
+  } catch (err) {
+    handleFirestoreError('saveAdminCredentialsToFirestore', err);
     return false;
   }
 }

@@ -103,6 +103,7 @@ import {
   directDeleteCategoryFromFirestore,
   directSaveCategoryToFirestore,
   directFetchCategoriesFromFirestore,
+  directChangeAdminPasswordInFirestore,
 } from '../services/clientFirestore';
 import { fetchSupervisors, getCachedSupervisors, cleanSupervisorsList, syncSupervisorsToLocalStorage } from '../services/supervisorsService';
 import { SkeletonLawCard, SkeletonLawRow, SkeletonUserRow, Skeleton } from './common/Skeleton';
@@ -292,6 +293,16 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ currentAdmin, onLawsUp
   const [brandingFeedback, setBrandingFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
   const [resettingBranding, setResettingBranding] = useState(false);
   const logoFileInputRef = useRef<HTMLInputElement>(null);
+
+  // Admin Password Change state
+  const [currentAdminPassword, setCurrentAdminPassword] = useState('');
+  const [newAdminPassword, setNewAdminPassword] = useState('');
+  const [confirmAdminPassword, setConfirmAdminPassword] = useState('');
+  const [showCurrentAdminPassword, setShowCurrentAdminPassword] = useState(false);
+  const [showNewAdminPassword, setShowNewAdminPassword] = useState(false);
+  const [showConfirmAdminPassword, setShowConfirmAdminPassword] = useState(false);
+  const [changingAdminPassword, setChangingAdminPassword] = useState(false);
+  const [adminPasswordFeedback, setAdminPasswordFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
 
   // Founder Info & Site Overview state
   const [founderNameInput, setFounderNameInput] = useState('أ. صلاح الدين عابد');
@@ -1544,6 +1555,99 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ currentAdmin, onLawsUp
       });
     } finally {
       setResettingBranding(false);
+    }
+  };
+
+  // Change Main Admin Password from Settings
+  const handleChangeAdminPassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAdminPasswordFeedback(null);
+
+    const cur = currentAdminPassword.trim();
+    const next = newAdminPassword.trim();
+    const conf = confirmAdminPassword.trim();
+
+    if (!cur) {
+      setAdminPasswordFeedback({ type: 'error', message: 'يرجى إدخال كلمة المرور الحالية للمسؤول.' });
+      return;
+    }
+    if (!next || next.length < 6) {
+      setAdminPasswordFeedback({ type: 'error', message: 'يجب ألا تقل كلمة المرور الجديدة عن 6 أحرف أو أرقام.' });
+      return;
+    }
+    if (next !== conf) {
+      setAdminPasswordFeedback({ type: 'error', message: 'كلمة المرور الجديدة وتأكيدها غير متطابقين.' });
+      return;
+    }
+
+    setChangingAdminPassword(true);
+    try {
+      let handledByServer = false;
+      try {
+        const res = await fetch('/api/admin/change-password', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-admin-role': currentAdmin?.role || 'admin',
+          },
+          body: JSON.stringify({
+            currentPassword: cur,
+            newPassword: next,
+            confirmPassword: conf,
+          }),
+        });
+        const parsed = await safeFetchJson<any>(res);
+
+        if (res.ok && parsed.ok && parsed.data?.success) {
+          handledByServer = true;
+          setCurrentAdminPassword('');
+          setNewAdminPassword('');
+          setConfirmAdminPassword('');
+          setAdminPasswordFeedback({
+            type: 'success',
+            message: parsed.data.message || 'تم تغيير كلمة مرور مسؤول النظام وحفظها بنجاح.',
+          });
+          notifySync('system_settings');
+          return;
+        }
+
+        if (res.status === 400 || res.status === 401 || res.status === 403) {
+          handledByServer = true;
+          setAdminPasswordFeedback({
+            type: 'error',
+            message: parsed.error || parsed.data?.error || 'كلمة المرور الحالية غير صحيحة.',
+          });
+          return;
+        }
+      } catch (serverErr) {
+        console.warn('[Admin Password] Server endpoint unreachable, falling back to Firestore:', serverErr);
+      }
+
+      if (!handledByServer) {
+        const directRes = await directChangeAdminPasswordInFirestore(cur, next);
+        if (directRes.ok) {
+          setCurrentAdminPassword('');
+          setNewAdminPassword('');
+          setConfirmAdminPassword('');
+          setAdminPasswordFeedback({
+            type: 'success',
+            message: directRes.message || 'تم تغيير كلمة مرور مسؤول النظام وحفظها سحابياً بنجاح.',
+          });
+          notifySync('system_settings');
+        } else {
+          setAdminPasswordFeedback({
+            type: 'error',
+            message: directRes.error || 'تعذر تحديث كلمة المرور، يرجى التأكد من كلمة المرور الحالية.',
+          });
+        }
+      }
+    } catch (err: any) {
+      setAdminPasswordFeedback({
+        type: 'error',
+        message: err?.message || 'حدث خطأ غير متوقع أثناء تحديث كلمة المرور.',
+      });
+    } finally {
+      setChangingAdminPassword(false);
     }
   };
 
@@ -5504,6 +5608,168 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ currentAdmin, onLawsUp
             
             {/* Form Section (8 cols) */}
             <div className="lg:col-span-8 space-y-6">
+
+              {/* Security Card: Change Admin Password */}
+              {!isSupervisor && (
+                <form
+                  onSubmit={handleChangeAdminPassword}
+                  className="bg-white rounded-2xl border border-emerald-200/90 p-5 sm:p-6 shadow-xs space-y-5"
+                >
+                  <div className="flex items-center justify-between gap-3 pb-3 border-b border-gray-100 flex-wrap">
+                    <div className="flex items-center gap-2.5">
+                      <div className="w-9 h-9 rounded-xl bg-[#12281e] text-amber-400 flex items-center justify-center shrink-0 shadow-xs">
+                        <Lock className="w-4 h-4" />
+                      </div>
+                      <div>
+                        <h4 className="text-sm font-bold text-gray-900">تغيير كلمة مرور مسؤول النظام (Admin)</h4>
+                        <p className="text-[11px] text-gray-500">
+                          تحديث كلمة المرور لحساب المسؤول العام <span className="font-mono font-bold text-emerald-800">admin</span> وحفظها مشفرة سحابياً
+                        </p>
+                      </div>
+                    </div>
+                    <span className="text-[10px] font-bold px-2.5 py-1 rounded-full bg-emerald-50 text-emerald-800 border border-emerald-200 flex items-center gap-1">
+                      <ShieldCheck className="w-3.5 h-3.5 text-emerald-600" />
+                      حماية مشفرة PBKDF2
+                    </span>
+                  </div>
+
+                  {adminPasswordFeedback && (
+                    <div
+                      id="admin-password-feedback"
+                      className={`p-3.5 rounded-xl text-xs font-semibold flex items-center justify-between gap-2 border ${
+                        adminPasswordFeedback.type === 'success'
+                          ? 'bg-emerald-50 text-emerald-900 border-emerald-300'
+                          : 'bg-red-50 text-red-900 border-red-300'
+                      }`}
+                    >
+                      <div className="flex items-center gap-2">
+                        {adminPasswordFeedback.type === 'success' ? (
+                          <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                        ) : (
+                          <AlertTriangle className="w-4 h-4 text-red-600 shrink-0" />
+                        )}
+                        <span>{adminPasswordFeedback.message}</span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setAdminPasswordFeedback(null)}
+                        className="text-gray-400 hover:text-gray-700 px-1.5 py-0.5 rounded text-[11px] cursor-pointer"
+                      >
+                        إغلاق
+                      </button>
+                    </div>
+                  )}
+
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                    {/* Current Password */}
+                    <div>
+                      <label className="block text-xs font-bold text-gray-800 mb-1.5">
+                        كلمة المرور الحالية <span className="text-red-500">*</span>
+                      </label>
+                      <div className="relative">
+                        <input
+                          id="input-admin-current-password"
+                          type={showCurrentAdminPassword ? 'text' : 'password'}
+                          value={currentAdminPassword}
+                          onChange={(e) => setCurrentAdminPassword(e.target.value)}
+                          placeholder="أدخل كلمة المرور الحالية"
+                          autoComplete="current-password"
+                          className="w-full pl-9 pr-3.5 py-2.5 bg-gray-50 border border-gray-300 rounded-xl text-xs font-semibold focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#12281e] transition-all"
+                          required
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowCurrentAdminPassword(!showCurrentAdminPassword)}
+                          className="absolute left-2.5 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-700 p-1 cursor-pointer"
+                          title={showCurrentAdminPassword ? 'إخفاء' : 'إظهار'}
+                        >
+                          {showCurrentAdminPassword ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* New Password */}
+                    <div>
+                      <label className="block text-xs font-bold text-gray-800 mb-1.5">
+                        كلمة المرور الجديدة <span className="text-red-500">*</span>
+                      </label>
+                      <div className="relative">
+                        <input
+                          id="input-admin-new-password"
+                          type={showNewAdminPassword ? 'text' : 'password'}
+                          value={newAdminPassword}
+                          onChange={(e) => setNewAdminPassword(e.target.value)}
+                          placeholder="6 أحرف أو أرقام على الأقل"
+                          autoComplete="new-password"
+                          minLength={6}
+                          className="w-full pl-9 pr-3.5 py-2.5 bg-gray-50 border border-gray-300 rounded-xl text-xs font-semibold focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#12281e] transition-all"
+                          required
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowNewAdminPassword(!showNewAdminPassword)}
+                          className="absolute left-2.5 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-700 p-1 cursor-pointer"
+                          title={showNewAdminPassword ? 'إخفاء' : 'إظهار'}
+                        >
+                          {showNewAdminPassword ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* Confirm New Password */}
+                    <div>
+                      <label className="block text-xs font-bold text-gray-800 mb-1.5">
+                        تأكيد كلمة المرور الجديدة <span className="text-red-500">*</span>
+                      </label>
+                      <div className="relative">
+                        <input
+                          id="input-admin-confirm-password"
+                          type={showConfirmAdminPassword ? 'text' : 'password'}
+                          value={confirmAdminPassword}
+                          onChange={(e) => setConfirmAdminPassword(e.target.value)}
+                          placeholder="أعد كتابة كلمة المرور الجديدة"
+                          autoComplete="new-password"
+                          minLength={6}
+                          className="w-full pl-9 pr-3.5 py-2.5 bg-gray-50 border border-gray-300 rounded-xl text-xs font-semibold focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#12281e] transition-all"
+                          required
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowConfirmAdminPassword(!showConfirmAdminPassword)}
+                          className="absolute left-2.5 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-700 p-1 cursor-pointer"
+                          title={showConfirmAdminPassword ? 'إخفاء' : 'إظهار'}
+                        >
+                          {showConfirmAdminPassword ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-1">
+                    <p className="text-[11px] text-gray-500">
+                      بعد التحديث سيتم اعتماد كلمة المرور الجديدة فوراً في بوابة تسجيل الدخول وإلغاء كلمة المرور السابقة.
+                    </p>
+                    <button
+                      type="submit"
+                      id="change-admin-password-btn"
+                      disabled={changingAdminPassword}
+                      className="px-5 py-2.5 bg-[#12281e] hover:bg-[#1a3a2d] text-white text-xs font-bold rounded-xl shadow-xs flex items-center justify-center gap-2 transition-all cursor-pointer disabled:opacity-50 shrink-0"
+                    >
+                      {changingAdminPassword ? (
+                        <>
+                          <Loader2 className="w-3.5 h-3.5 animate-spin text-emerald-400" />
+                          <span>جاري التحديث...</span>
+                        </>
+                      ) : (
+                        <>
+                          <ShieldCheck className="w-4 h-4 text-amber-400" />
+                          <span>تحديث كلمة مرور المسؤول</span>
+                        </>
+                      )}
+                    </button>
+                  </div>
+                </form>
+              )}
 
               {/* Card 1: System Name and Identity */}
               <div className="bg-white rounded-2xl border border-gray-200 p-5 sm:p-6 shadow-xs space-y-5">

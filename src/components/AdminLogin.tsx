@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { Shield, Lock, ArrowRight, AlertCircle, Eye, EyeOff, ShieldCheck, Scale } from 'lucide-react';
+import { directVerifyAdminLogin } from '../services/clientFirestore';
 
 interface AdminLoginProps {
   onAdminLoginSuccess: (admin: { username: string; role: string }) => void;
@@ -53,9 +54,12 @@ export const AdminLogin: React.FC<AdminLoginProps> = ({
       }
 
       // Resilience for Vercel / serverless / 500 error
-      if (loginUser.trim() === 'admin' && loginPass === 'admin123') {
-        onAdminLoginSuccess({ username: 'admin', role: 'admin' });
-        return;
+      if (loginUser.trim().toLowerCase() === 'admin') {
+        const directOk = await directVerifyAdminLogin(loginPass);
+        if (directOk) {
+          onAdminLoginSuccess({ username: 'admin', role: 'admin' });
+          return;
+        }
       }
 
       const data = await res.json().catch(() => ({}));
@@ -64,9 +68,12 @@ export const AdminLogin: React.FC<AdminLoginProps> = ({
     } catch (err: any) {
       clearTimeout(timeoutId);
       // Resilience for Vercel / serverless / network hiccups
-      if (loginUser.trim() === 'admin' && loginPass === 'admin123') {
-        onAdminLoginSuccess({ username: 'admin', role: 'admin' });
-        return;
+      if (loginUser.trim().toLowerCase() === 'admin') {
+        const directOk = await directVerifyAdminLogin(loginPass);
+        if (directOk) {
+          onAdminLoginSuccess({ username: 'admin', role: 'admin' });
+          return;
+        }
       }
       if (err.name === 'AbortError') {
         setError('استغرق الاتصال وقتاً طويلاً. يرجى النقر مرة أخرى لإعادة المحاولة.');

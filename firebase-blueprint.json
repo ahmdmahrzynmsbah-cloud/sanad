@@ -58,7 +58,12 @@
         "founderBio": { "type": "string", "description": "Biography/introduction of the founder" },
         "founderPhotoUrl": { "type": "string", "description": "Photo URL of the founder" },
         "founderQuote": { "type": "string", "description": "Inspiring quote or vision statement from founder" },
-        "siteOverview": { "type": "string", "description": "Detailed overview of the platform and mission" }
+        "siteOverview": { "type": "string", "description": "Detailed overview of the platform and mission" },
+        "username": { "type": "string", "description": "Admin username inside admin_credentials document" },
+        "passwordHash": { "type": "string", "description": "Salted PBKDF2-SHA256 hash of admin password" },
+        "salt": { "type": "string", "description": "Random hex salt for admin password hash" },
+        "iterations": { "type": "number", "description": "PBKDF2 iteration count" },
+        "updatedAt": { "type": "string", "description": "ISO timestamp of last settings or credential update" }
       }
     },
     "supervisors": {

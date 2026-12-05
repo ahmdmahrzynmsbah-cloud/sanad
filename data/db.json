@@ -85,7 +85,38 @@
   "subscriptionPlans": [],
   "videos": [],
   "deletedLawIds": [],
-  "professionals": [],
+  "professionals": [
+    {
+      "id": "prof-1795979660009-gdty",
+      "isVerified": false,
+      "updatedAt": "2026-11-29T19:15:07.221Z",
+      "createdAt": "2026-11-29T19:14:20.009Z",
+      "licenseNumber": "",
+      "type": "auditor",
+      "name": "خالد السيد",
+      "city": "بيتونيا",
+      "title": "مدقق حسابات قاتوني",
+      "bio": "vghjkl;'klnmbzcvs\nsdfasfasdf\nSDFSFSDFDS\nfDS\nFDS\nFSD\nFDS\nFDS\nFDS\nFDS",
+      "address": "شارع المدارس",
+      "logoUrl": "data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/4gHYSUNDX1BST0ZJTEUAAQEAAAHIAAAAAAQwAABtbnRyUkdCIFhZWiAH4AABAAEAAAAAAABhY3NwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQAA9tYAAQAAAADTLQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAlkZXNjAAAA8AAAACRyWFlaAAABFAAAABRnWFlaAAABKAAAABRiWFlaAAABPAAAABR3dHB0AAABUAAAABRyVFJDAAABZAAAAChnVFJDAAABZAAAAChiVFJDAAABZAAAAChjcHJ0AAABjAAAADxtbHVjAAAAAAAAAAEAAAAMZW5VUwAAAAgAAAAcAHMAUgBHAEJYWVogAAAAAAAAb6IAADj1AAADkFhZWiAAAAAAAABimQAAt4UAABjaWFlaIAAAAAAAACSgAAAPhAAAts9YWVogAAAAAAAA9tYAAQAAAADTLXBhcmEAAAAAAAQAAAACZmYAAPKnAAANWQAAE9AAAApbAAAAAAAAAABtbHVjAAAAAAAAAAEAAAAMZW5VUwAAACAAAAAcAEcAbwBvAGcAbABlACAASQBuAGMALgAgADIAMAAxADb/2wBDAFA3PEY8MlBGQUZaVVBfeMiCeG5uePWvuZHI////////////////////////////////////////////////////2wBDAVVaWnhpeOuCguv/////////////////////////////////////////////////////////////////////////wAARCAC5AZADASIAAhEBAxEB/8QAGAABAQEBAQAAAAAAAAAAAAAAAAECAwT/xAAuEAACAgAGAAYCAgICAwAAAAAAAQIRAxIhMUFRBCIyYXGBM5ETQiOhYvBS0eH/xAAXAQEBAQEAAAAAAAAAAAAAAAAAAQID/8QAHhEBAQADAAMBAQEAAAAAAAAAAAECETESIUFRcWH/2gAMAwEAAhEDEQA/APaAAAAAAAAAAAAAAAAAAABG6VsCmJYkY7s4znKXOnRyNaTbtLHf9V+znKcpbuzILpAAFGlG1dpfIy/8omnF5Eq1WrRnfhEBQt0pIQ1bj2WHqjtuZTp2gIDWIqnps9TJl1AWMXL47LUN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",
+      "phone": "059999999999",
+      "email": "abd.alfatah.jaafreh@gmail.com",
+      "secondaryPhone": "",
+      "status": "approved",
+      "whatsapp": "+9725999999999",
+      "governorate": "رام الله والبيرة",
+      "services": [
+        "تدقيق حسابات قانوني",
+        "إعداد ومراجعة القوائم المالية",
+        "استشارات ضريبية ومقاصة",
+        "مسك دفاتر محاسبية وسجلات",
+        "إقرارات ضريبة الدخل والقيمة المضافة",
+        "دراسات جدوى وخطط أعمال",
+        "تأسيس وتسجيل الشركات"
+      ],
+      "website": ""
+    }
+  ],
   "professionalTypes": [
     {
       "id": "accountant",
@@ -136,5 +167,12 @@
     "title": "إدارة الدليل المهني (المحاسبين والمدققين والمكاتب)",
     "subtitle": "إدارة ومراجعة طلبات الانضمام للدليل المهني واعتماد ظهورها أو تعديلها وحذفها."
   },
-  "internalMail": []
+  "internalMail": [],
+  "adminCredentials": {
+    "username": "admin",
+    "passwordHash": "643c21de71dbe934cb3b020740582af072580ee33605c812a74128ef4214741f",
+    "salt": "975abfac6e38e67fcc4b17dd80c96827",
+    "iterations": 100000,
+    "updatedAt": "2026-11-29T20:12:13.410Z"
+  }
 }

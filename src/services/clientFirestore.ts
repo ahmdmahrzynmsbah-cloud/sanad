@@ -3,6 +3,11 @@ import { initializeFirestore, getFirestore, collection, doc, getDoc, setDoc, get
 import type { Law, User, LawRequest, SubscriptionPlan, LegalCategory, ReferenceEvaluation, ReferenceStats } from '../types';
 import { DEFAULT_LEGAL_CATEGORIES } from '../types';
 import { normalizeAuthIdentifier, isMatchingUser } from '../utils/authUtils';
+import {
+  StoredAdminCredentials,
+  hashAdminPassword,
+  verifyAdminPassword,
+} from '../utils/adminCredentials';
 
 try {
   setLogLevel('silent');
@@ -588,9 +593,16 @@ export async function directLoginUser(
   const rawId = String(identifier || '').trim();
   const rawPass = String(password || '').trim();
 
-  // 0. Check admin credentials directly
+  // 0. Check admin credentials directly against Cloud Firestore (system_settings/admin_credentials)
   const cleanId = rawId.toLowerCase().replace(/[@#]/g, '');
-  if ((cleanId === 'admin' || rawId.toLowerCase() === 'admin') && rawPass === 'admin123') {
+  if (cleanId === 'admin' || rawId.toLowerCase() === 'admin') {
+    const isAdminValid = await directVerifyAdminLogin(rawPass);
+    if (!isAdminValid) {
+      return {
+        ok: false,
+        error: 'بيانات الدخول أو كلمة المرور غير صحيحة',
+      };
+    }
     const adminUser: User = {
       id: 'admin_master',
       username: 'admin',
@@ -981,6 +993,80 @@ export async function directSaveAutoApproveToFirestore(autoApprove: boolean): Pr
   } catch (err) {
     handleClientFirestoreError('directSaveAutoApproveToFirestore', err);
     return false;
+  }
+}
+
+export async function directFetchAdminCredentialsFromFirestore(): Promise<StoredAdminCredentials | null> {
+  const db = getClientDb(true);
+  if (!db) return null;
+
+  try {
+    const credRef = doc(db, 'system_settings', 'admin_credentials');
+    const snap = await getDoc(credRef);
+    if (snap.exists()) {
+      const data = snap.data() as StoredAdminCredentials;
+      if (data && data.passwordHash && data.salt) {
+        return data;
+      }
+    }
+    return null;
+  } catch (err) {
+    handleClientFirestoreError('directFetchAdminCredentialsFromFirestore', err);
+    return null;
+  }
+}
+
+export async function directVerifyAdminLogin(candidatePassword: string): Promise<boolean> {
+  const rawPass = String(candidatePassword || '').trim();
+  if (!rawPass) return false;
+
+  const cloudCreds = await directFetchAdminCredentialsFromFirestore();
+  return verifyAdminPassword(rawPass, cloudCreds, 'admin123');
+}
+
+export async function directChangeAdminPasswordInFirestore(
+  currentPassword: string,
+  newPassword: string
+): Promise<{ ok: boolean; error?: string; message?: string }> {
+  const curPass = String(currentPassword || '').trim();
+  const nextPass = String(newPassword || '').trim();
+
+  if (!curPass || !nextPass) {
+    return { ok: false, error: 'يرجى إدخال كلمة المرور الحالية والجديدة.' };
+  }
+  if (nextPass.length < 6) {
+    return { ok: false, error: 'يجب ألا تقل كلمة المرور الجديدة عن 6 أحرف أو أرقام.' };
+  }
+
+  const db = getClientDb(true);
+  if (!db) {
+    return { ok: false, error: 'تعذر الاتصال بقاعدة البيانات السحابية حالياً.' };
+  }
+
+  try {
+    const existingCreds = await directFetchAdminCredentialsFromFirestore();
+    const isValid = await verifyAdminPassword(curPass, existingCreds, 'admin123');
+    if (!isValid) {
+      return { ok: false, error: 'كلمة المرور الحالية غير صحيحة.' };
+    }
+
+    const { passwordHash, salt, iterations } = await hashAdminPassword(nextPass);
+    const credRef = doc(db, 'system_settings', 'admin_credentials');
+    await setDoc(credRef, {
+      username: 'admin',
+      passwordHash,
+      salt,
+      iterations,
+      updatedAt: new Date().toISOString(),
+    });
+
+    return {
+      ok: true,
+      message: 'تم تغيير كلمة مرور مسؤول النظام وحفظها سحابياً بنجاح.',
+    };
+  } catch (err) {
+    handleClientFirestoreError('directChangeAdminPasswordInFirestore', err);
+    return { ok: false, error: 'تعذر حفظ كلمة المرور الجديدة في السحابة، يرجى المحاولة مجدداً.' };
   }
 }
 
