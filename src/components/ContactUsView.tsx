@@ -11,6 +11,7 @@ import {
 } from 'lucide-react';
 import { ContactInfo, ContactWhatsappItem } from '../types';
 import { useSync } from '../utils/sync';
+import { directFetchContactInfoFromFirestore } from '../services/clientFirestore';
 
 interface ContactUsViewProps {
   onBackToHome?: () => void;
@@ -52,6 +53,35 @@ export const ContactUsView: React.FC<ContactUsViewProps> = ({ onBackToHome, cont
   const [loading, setLoading] = useState(!propData);
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
+  const loadLatestContact = async () => {
+    try {
+      const [apiData, directData] = await Promise.all([
+        fetch(`/api/system/contact?_t=${Date.now()}`, { cache: 'no-store' })
+          .then(async (res) => {
+            if (!res.ok) return null;
+            const d = await res.json();
+            return d?.contactInfo || null;
+          })
+          .catch(() => null),
+        directFetchContactInfoFromFirestore().catch(() => null),
+      ]);
+      const apiTs = apiData?.updatedAt ? new Date(apiData.updatedAt).getTime() : 0;
+      const directTs = directData?.updatedAt ? new Date(directData.updatedAt).getTime() : 0;
+      const best =
+        !apiData ? directData
+        : !directData ? apiData
+        : directTs > apiTs ? directData : apiData;
+
+      if (best) {
+        setContact(best);
+      }
+    } catch (err) {
+      console.warn('Failed to load contact info:', err);
+    } finally {
+      setLoading(false);
+    }
+  };
+
   useEffect(() => {
     if (propData) {
       setContact(propData);
@@ -59,34 +89,11 @@ export const ContactUsView: React.FC<ContactUsViewProps> = ({ onBackToHome, cont
       return;
     }
 
-    const fetchContact = async () => {
-      try {
-        const res = await fetch('/api/system/contact');
-        if (res.ok) {
-          const data = await res.json();
-          if (data && data.contactInfo) {
-            setContact(data.contactInfo);
-          }
-        }
-      } catch (err) {
-        console.warn('Failed to load contact info:', err);
-      } finally {
-        setLoading(false);
-      }
-    };
-
-    fetchContact();
+    loadLatestContact();
   }, [propData]);
 
   useSync(['contact_info', 'system_settings', 'all'], () => {
-    fetch('/api/system/contact')
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data) => {
-        if (data && data.contactInfo) {
-          setContact(data.contactInfo);
-        }
-      })
-      .catch(() => {});
+    loadLatestContact();
   });
 
   const copyToClipboard = (text: string, id: string) => {

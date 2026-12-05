@@ -135,7 +135,46 @@ export const HomeLandingView: React.FC<HomeLandingViewProps> = ({
     return 'استعرض شبكة الهيئات والجامعات والمؤسسات والشركات الشريكة في نشر الثقافة والوعي القانوني.';
   });
 
-  useSync(['supervisors_header', 'all'], () => {
+  const loadSectionHeaders = async () => {
+    try {
+      const [supRes, sitesRes, partnersRes] = await Promise.all([
+        fetch(`/api/admin/settings/supervisors-header?_t=${Date.now()}`, { cache: 'no-store' }).catch(() => null),
+        fetch(`/api/admin/settings/related-sites-header?_t=${Date.now()}`, { cache: 'no-store' }).catch(() => null),
+        fetch(`/api/admin/settings/partners-header?_t=${Date.now()}`, { cache: 'no-store' }).catch(() => null),
+      ]);
+      if (supRes?.ok) {
+        const d = await supRes.json();
+        if (d.title) setSupervisorsTitle(d.title);
+        if (d.subtitle) setSupervisorsSubtitle(d.subtitle);
+        try { localStorage.setItem('supervisors_header_settings', JSON.stringify(d)); } catch {}
+      }
+      if (sitesRes?.ok) {
+        const d = await sitesRes.json();
+        if (d.title) setRelatedSitesTitle(d.title);
+        if (d.subtitle) setRelatedSitesSubtitle(d.subtitle);
+        try { localStorage.setItem('related_sites_header_settings', JSON.stringify(d)); } catch {}
+      }
+      if (partnersRes?.ok) {
+        const d = await partnersRes.json();
+        if (d.title) setPartnersTitle(d.title);
+        if (d.subtitle) setPartnersSubtitle(d.subtitle);
+        try { localStorage.setItem('partners_header_settings', JSON.stringify(d)); } catch {}
+      }
+    } catch {}
+  };
+
+  useEffect(() => {
+    if (!branding) return;
+    const b: any = branding;
+    if (b.supervisorsHeaderTitle) setSupervisorsTitle(b.supervisorsHeaderTitle);
+    if (b.supervisorsHeaderSubtitle) setSupervisorsSubtitle(b.supervisorsHeaderSubtitle);
+    if (b.relatedSitesHeaderTitle) setRelatedSitesTitle(b.relatedSitesHeaderTitle);
+    if (b.relatedSitesHeaderSubtitle) setRelatedSitesSubtitle(b.relatedSitesHeaderSubtitle);
+    if (b.partnersHeaderTitle) setPartnersTitle(b.partnersHeaderTitle);
+    if (b.partnersHeaderSubtitle) setPartnersSubtitle(b.partnersHeaderSubtitle);
+  }, [branding]);
+
+  useSync(['supervisors_header', 'system_settings', 'all'], () => {
     try {
       const saved = localStorage.getItem('supervisors_header_settings');
       if (saved) {
@@ -144,9 +183,10 @@ export const HomeLandingView: React.FC<HomeLandingViewProps> = ({
         if (parsed.subtitle) setSupervisorsSubtitle(parsed.subtitle);
       }
     } catch {}
+    loadSectionHeaders();
   });
 
-  useSync(['related_sites_header', 'all'], () => {
+  useSync(['related_sites_header', 'system_settings', 'all'], () => {
     try {
       const saved = localStorage.getItem('related_sites_header_settings');
       if (saved) {
@@ -157,7 +197,7 @@ export const HomeLandingView: React.FC<HomeLandingViewProps> = ({
     } catch {}
   });
 
-  useSync(['partners_header', 'all'], () => {
+  useSync(['partners_header', 'system_settings', 'all'], () => {
     try {
       const saved = localStorage.getItem('partners_header_settings');
       if (saved) {
@@ -170,10 +210,10 @@ export const HomeLandingView: React.FC<HomeLandingViewProps> = ({
 
   const loadSupervisors = async () => {
     try {
-      const res = await fetch(`/api/supervisors?t=${Date.now()}`);
+      const res = await fetch(`/api/supervisors?t=${Date.now()}`, { cache: 'no-store' });
       if (res.ok) {
         const data = await res.json();
-        if (data.supervisors && Array.isArray(data.supervisors) && data.supervisors.length > 0) {
+        if (data.supervisors && Array.isArray(data.supervisors)) {
           const sorted = [...data.supervisors].sort((a: Supervisor, b: Supervisor) => (a.order || 0) - (b.order || 0));
           setSupervisors(sorted);
           try {
@@ -186,6 +226,7 @@ export const HomeLandingView: React.FC<HomeLandingViewProps> = ({
 
   useEffect(() => {
     loadSupervisors();
+    loadSectionHeaders();
   }, []);
 
   useSync(['supervisors', 'all'], () => {
@@ -221,6 +262,11 @@ export const HomeLandingView: React.FC<HomeLandingViewProps> = ({
   const logoWidth = branding?.chatbotLogoWidth || 'wide';
   const logoBgStyle = branding?.chatbotLogoBgStyle || 'light-card';
   const logoPadding = branding?.chatbotLogoPadding || 'normal';
+  const [chatbotLogoError, setChatbotLogoError] = useState(false);
+
+  useEffect(() => {
+    setChatbotLogoError(false);
+  }, [chatbotLogoUrl]);
 
   // Helper classes for dynamic logo container sizing
   const getLogoSizeClasses = () => {
@@ -302,14 +348,12 @@ export const HomeLandingView: React.FC<HomeLandingViewProps> = ({
                   title="المستشار الذكي سَنَد - انقر للمحادثة والاستشارة الفورية"
                 >
                   {/* Image/Icon occupying the entire container neatly */}
-                  {chatbotLogoUrl ? (
+                  {chatbotLogoUrl && !chatbotLogoError ? (
                     <img
                       src={chatbotLogoUrl}
                       alt={chatbotName}
                       className="w-full h-full object-contain drop-shadow-sm select-none"
-                      onError={(e) => {
-                        (e.target as HTMLElement).style.display = 'none';
-                      }}
+                      onError={() => setChatbotLogoError(true)}
                     />
                   ) : (
                     <div className="w-full h-full bg-gradient-to-br from-emerald-600/80 to-teal-800/80 rounded-xl flex items-center justify-center text-white border border-emerald-400/40">

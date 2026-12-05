@@ -149,161 +149,155 @@ export default function App() {
     }
   };
 
-  // Fetch Laws count
+  const hasCustomBrandingData = (b: any): boolean => {
+    if (!b || typeof b !== 'object') return false;
+    return Boolean(
+      b.logoUrl ||
+      b.chatbotLogoUrl ||
+      (b.systemName && b.systemName !== 'مساعد الجمارك والضرائب' && b.systemName !== 'مساعد الجمارك والضرائب الفلسطيني') ||
+      (b.founderName && b.founderName !== 'المستشار القانوني أ. محمد ناصر خليل')
+    );
+  };
+
+  const pickFreshestRecord = <T extends { updatedAt?: string }>(
+    apiData: T | null | undefined,
+    cloudData: T | null | undefined,
+    isCustomized?: (item: T) => boolean
+  ): T | null => {
+    if (!apiData && !cloudData) return null;
+    if (!apiData) return cloudData || null;
+    if (!cloudData) return apiData;
+
+    const apiCustom = isCustomized ? isCustomized(apiData) : false;
+    const cloudCustom = isCustomized ? isCustomized(cloudData) : false;
+    if (cloudCustom && !apiCustom) return cloudData;
+    if (apiCustom && !cloudCustom) return apiData;
+
+    const apiTs = apiData.updatedAt ? new Date(apiData.updatedAt).getTime() : 0;
+    const cloudTs = cloudData.updatedAt ? new Date(cloudData.updatedAt).getTime() : 0;
+    if (cloudTs > apiTs) return cloudData;
+    return apiData;
+  };
+
+  // Fetch Laws count (compares API with Firestore fallback so cold-starts never lock count at 0)
   const fetchLawsCount = useCallback(async () => {
-    let loadedCount = 0;
-    try {
-      const res = await fetch(`/api/laws?_t=${Date.now()}`, { cache: 'no-store' });
-      const data = await res.json();
-      if (res.ok && Array.isArray(data.laws)) {
-        loadedCount = data.laws.length;
-        setLawsCount(loadedCount);
-        try {
-          localStorage.setItem('pal_laws_count', String(loadedCount));
-        } catch {}
-        return;
-      }
-    } catch (err) {
-      console.warn('Failed to load laws count from API:', err);
-    }
+    const [apiCount, firestoreLaws] = await Promise.all([
+      fetch(`/api/laws?_t=${Date.now()}`, { cache: 'no-store' })
+        .then(async (res) => {
+          if (!res.ok) return null;
+          const data = await res.json();
+          return Array.isArray(data.laws) ? data.laws.length : null;
+        })
+        .catch(() => null),
+      import('./services/clientFirestore')
+        .then(({ directFetchLawsFromFirestore }) => directFetchLawsFromFirestore())
+        .catch(() => null),
+    ]);
 
-    try {
-      const { directFetchLawsFromFirestore } = await import('./services/clientFirestore');
-      const firestoreLaws = await directFetchLawsFromFirestore();
-      if (Array.isArray(firestoreLaws)) {
-        loadedCount = firestoreLaws.length;
-        setLawsCount(loadedCount);
-        try {
-          localStorage.setItem('pal_laws_count', String(loadedCount));
-        } catch {}
-        return;
-      }
-    } catch (fsErr) {
-      console.warn('Direct Firestore laws count notice:', fsErr);
-    }
+    const fsCount = Array.isArray(firestoreLaws) ? firestoreLaws.length : null;
+    const finalCount =
+      apiCount !== null && (apiCount > 0 || fsCount === null || fsCount === 0)
+        ? apiCount
+        : (fsCount ?? apiCount ?? 0);
 
-    setLawsCount(0);
+    setLawsCount(finalCount);
     try {
-      localStorage.setItem('pal_laws_count', '0');
+      localStorage.setItem('pal_laws_count', String(finalCount));
     } catch {}
   }, []);
 
-  // Fetch System Branding
+  // Fetch System Branding from both API and Cloud Firestore, picking freshest/non-default record
   const fetchBranding = useCallback(async () => {
-    let loaded = false;
-    try {
-      const res = await fetch(`/api/system/branding?_t=${Date.now()}`, { cache: 'no-store' });
-      const data = await res.json();
-      if (res.ok && data) {
-        setBranding(data);
-        if (data.systemName) {
-          document.title = data.systemName;
+    const [apiData, directData] = await Promise.all([
+      fetch(`/api/system/branding?_t=${Date.now()}`, { cache: 'no-store' })
+        .then(async (res) => (res.ok ? await res.json() : null))
+        .catch(() => null),
+      directFetchBrandingFromFirestore().catch(() => null),
+    ]);
+
+    const best = pickFreshestRecord(apiData, directData, hasCustomBrandingData);
+    if (best && (best.systemName || best.logoUrl || best.chatbotLogoUrl || best.founderName)) {
+      setBranding((prev) => {
+        const merged = { ...(prev || {}), ...best };
+        if (merged.systemName) {
+          document.title = merged.systemName;
         }
         try {
-          localStorage.setItem('sanad_custom_branding', JSON.stringify(data));
+          localStorage.setItem('sanad_custom_branding', JSON.stringify(merged));
         } catch {}
-        loaded = true;
-      }
-    } catch {
-      // Fallback
+        return merged;
+      });
+      return;
     }
 
-    if (!loaded) {
-      // 1. Try localStorage
-      try {
-        const cached = localStorage.getItem('sanad_custom_branding');
-        if (cached) {
-          const parsed = JSON.parse(cached);
-          if (parsed && parsed.systemName) {
-            setBranding(parsed);
-            document.title = parsed.systemName;
-            loaded = true;
-          }
+    // Fallback to localStorage only when both network sources failed
+    try {
+      const cached = localStorage.getItem('sanad_custom_branding');
+      if (cached) {
+        const parsed = JSON.parse(cached);
+        if (parsed && parsed.systemName) {
+          setBranding(parsed);
+          document.title = parsed.systemName;
         }
-      } catch {}
-
-      // 2. Try Direct Firestore
-      try {
-        const direct = await directFetchBrandingFromFirestore();
-        if (direct && direct.systemName) {
-          setBranding(direct);
-          document.title = direct.systemName;
-          try {
-            localStorage.setItem('sanad_custom_branding', JSON.stringify(direct));
-          } catch {}
-        }
-      } catch (directErr) {
-        console.warn('Direct Firestore branding notice:', directErr);
       }
-    }
+    } catch {}
   }, []);
 
   // Fetch Platform About
   const fetchPlatformAbout = useCallback(async () => {
-    let loaded = false;
+    const [apiData, directData] = await Promise.all([
+      fetch(`/api/system/about?_t=${Date.now()}`, { cache: 'no-store' })
+        .then(async (res) => (res.ok ? await res.json() : null))
+        .catch(() => null),
+      directFetchPlatformAboutFromFirestore().catch(() => null),
+    ]);
+
+    const best = pickFreshestRecord(apiData, directData);
+    if (best && (best.overviewContent || best.pageHeaderTitle)) {
+      setPlatformAbout(best);
+      try {
+        localStorage.setItem('sanad_platform_about', JSON.stringify(best));
+        localStorage.setItem('sanad_about_data', JSON.stringify(best));
+      } catch {}
+      return;
+    }
+
     try {
-      const res = await fetch(`/api/system/about?_t=${Date.now()}`, { cache: 'no-store' });
-      const data = await res.json();
-      if (res.ok && data) {
-        setPlatformAbout(data);
-        try {
-          localStorage.setItem('sanad_platform_about', JSON.stringify(data));
-        } catch {}
-        loaded = true;
+      const cached = localStorage.getItem('sanad_platform_about') || localStorage.getItem('sanad_about_data');
+      if (cached) {
+        setPlatformAbout(JSON.parse(cached));
       }
     } catch {}
-
-    if (!loaded) {
-      try {
-        const cached = localStorage.getItem('sanad_platform_about');
-        if (cached) {
-          setPlatformAbout(JSON.parse(cached));
-        }
-      } catch {}
-      try {
-        const direct = await directFetchPlatformAboutFromFirestore();
-        if (direct) {
-          setPlatformAbout(direct);
-          try {
-            localStorage.setItem('sanad_platform_about', JSON.stringify(direct));
-          } catch {}
-        }
-      } catch {}
-    }
   }, []);
 
   // Fetch Contact Info
   const fetchContactInfo = useCallback(async () => {
-    let loaded = false;
+    const [apiData, directData] = await Promise.all([
+      fetch(`/api/system/contact?_t=${Date.now()}`, { cache: 'no-store' })
+        .then(async (res) => {
+          if (!res.ok) return null;
+          const data = await res.json();
+          return data?.contactInfo || null;
+        })
+        .catch(() => null),
+      directFetchContactInfoFromFirestore().catch(() => null),
+    ]);
+
+    const best = pickFreshestRecord(apiData, directData);
+    if (best) {
+      setContactInfo(best);
+      try {
+        localStorage.setItem('sanad_contact_info', JSON.stringify(best));
+      } catch {}
+      return;
+    }
+
     try {
-      const res = await fetch(`/api/system/contact?_t=${Date.now()}`, { cache: 'no-store' });
-      const data = await res.json();
-      if (res.ok && data && data.contactInfo) {
-        setContactInfo(data.contactInfo);
-        try {
-          localStorage.setItem('sanad_contact_info', JSON.stringify(data.contactInfo));
-        } catch {}
-        loaded = true;
+      const cached = localStorage.getItem('sanad_contact_info');
+      if (cached) {
+        setContactInfo(JSON.parse(cached));
       }
     } catch {}
-
-    if (!loaded) {
-      try {
-        const cached = localStorage.getItem('sanad_contact_info');
-        if (cached) {
-          setContactInfo(JSON.parse(cached));
-        }
-      } catch {}
-      try {
-        const direct = await directFetchContactInfoFromFirestore();
-        if (direct) {
-          setContactInfo(direct);
-          try {
-            localStorage.setItem('sanad_contact_info', JSON.stringify(direct));
-          } catch {}
-        }
-      } catch {}
-    }
   }, []);
 
   const fetchCurrentUser = useCallback(async () => {
@@ -343,8 +337,36 @@ export default function App() {
     fetchBranding();
     fetchPlatformAbout();
     fetchContactInfo();
+
+    const handleLocalBrandingEvent = (e: any) => {
+      if (e?.detail && typeof e.detail === 'object') {
+        setBranding((prev) => ({ ...(prev || {}), ...e.detail }));
+        if (e.detail.systemName) {
+          document.title = e.detail.systemName;
+        }
+      } else {
+        fetchBranding();
+      }
+    };
+    const handleStorageUpdate = (e: StorageEvent) => {
+      if (e.key === 'sanad_custom_branding' && e.newValue) {
+        try {
+          const parsed = JSON.parse(e.newValue);
+          if (parsed && parsed.systemName) {
+            setBranding(parsed);
+            document.title = parsed.systemName;
+          }
+        } catch {}
+      }
+    };
+    window.addEventListener('sanad_branding_updated', handleLocalBrandingEvent);
+    window.addEventListener('storage', handleStorageUpdate);
     
-    return () => cleanupSync();
+    return () => {
+      window.removeEventListener('sanad_branding_updated', handleLocalBrandingEvent);
+      window.removeEventListener('storage', handleStorageUpdate);
+      cleanupSync();
+    };
   }, [fetchLawsCount, fetchBranding, fetchPlatformAbout, fetchContactInfo]);
 
   // Realtime Firestore onSnapshot listener for currentUser and currentAdmin

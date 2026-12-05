@@ -90,40 +90,35 @@ export const ContactAdminTab: React.FC<ContactAdminTabProps> = ({ onContactUpdat
 
   // Fetch initial data
   const fetchContactData = async () => {
-    let loaded = false;
     try {
       setLoading(true);
-      const res = await fetch('/api/system/contact');
-      if (res.ok) {
-        const data = await res.json();
-        const info: ContactInfo = data.contactInfo || DEFAULT_CONTACT_DATA;
-        setWhatsappNumbers(info.whatsappNumbers || DEFAULT_CONTACT_DATA.whatsappNumbers);
-        setEmail(info.email || DEFAULT_CONTACT_DATA.email);
-        setSecondaryEmail(info.secondaryEmail || '');
-        setPhoneNumbers(info.phoneNumbers || DEFAULT_CONTACT_DATA.phoneNumbers || []);
-        setWorkHours(info.workHours || DEFAULT_CONTACT_DATA.workHours || '');
-        setAddress(info.address || DEFAULT_CONTACT_DATA.address || '');
-        setNotes(info.notes || DEFAULT_CONTACT_DATA.notes || '');
-        setUpdatedAt(info.updatedAt);
-        loaded = true;
-      }
-    } catch {}
+      const [apiData, directData] = await Promise.all([
+        fetch(`/api/system/contact?_t=${Date.now()}`, { cache: 'no-store' })
+          .then(async (res) => {
+            if (!res.ok) return null;
+            const d = await res.json();
+            return d?.contactInfo || null;
+          })
+          .catch(() => null),
+        directFetchContactInfoFromFirestore().catch(() => null),
+      ]);
 
-    if (!loaded) {
-      try {
-        const direct = await directFetchContactInfoFromFirestore();
-        if (direct) {
-          setWhatsappNumbers(direct.whatsappNumbers || DEFAULT_CONTACT_DATA.whatsappNumbers);
-          setEmail(direct.email || DEFAULT_CONTACT_DATA.email);
-          setSecondaryEmail(direct.secondaryEmail || '');
-          setPhoneNumbers(direct.phoneNumbers || DEFAULT_CONTACT_DATA.phoneNumbers || []);
-          setWorkHours(direct.workHours || DEFAULT_CONTACT_DATA.workHours || '');
-          setAddress(direct.address || DEFAULT_CONTACT_DATA.address || '');
-          setNotes(direct.notes || DEFAULT_CONTACT_DATA.notes || '');
-          setUpdatedAt(direct.updatedAt);
-        }
-      } catch {}
-    }
+      const apiTs = apiData?.updatedAt ? new Date(apiData.updatedAt).getTime() : 0;
+      const directTs = directData?.updatedAt ? new Date(directData.updatedAt).getTime() : 0;
+      const info: ContactInfo =
+        (!apiData ? directData
+        : !directData ? apiData
+        : directTs > apiTs ? directData : apiData) || DEFAULT_CONTACT_DATA;
+
+      setWhatsappNumbers(info.whatsappNumbers || DEFAULT_CONTACT_DATA.whatsappNumbers);
+      setEmail(info.email || DEFAULT_CONTACT_DATA.email);
+      setSecondaryEmail(info.secondaryEmail || '');
+      setPhoneNumbers(info.phoneNumbers || DEFAULT_CONTACT_DATA.phoneNumbers || []);
+      setWorkHours(info.workHours || DEFAULT_CONTACT_DATA.workHours || '');
+      setAddress(info.address || DEFAULT_CONTACT_DATA.address || '');
+      setNotes(info.notes || DEFAULT_CONTACT_DATA.notes || '');
+      setUpdatedAt(info.updatedAt);
+    } catch {}
     setLoading(false);
   };
 

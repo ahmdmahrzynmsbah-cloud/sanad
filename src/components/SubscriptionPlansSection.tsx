@@ -98,7 +98,7 @@ export const SubscriptionPlansSection: React.FC<SubscriptionPlansSectionProps> =
   const [isLoading, setIsLoading] = useState<boolean>(!initialPlans);
   const [whatsappPhone, setWhatsappPhone] = useState<string>('970599000000');
 
-  // Load plans from API or Firestore
+  // Load plans from API and Firestore in parallel
   useEffect(() => {
     let isMounted = true;
 
@@ -108,48 +108,38 @@ export const SubscriptionPlansSection: React.FC<SubscriptionPlansSectionProps> =
         deletedIds = JSON.parse(localStorage.getItem('sanad_deleted_plan_ids') || '[]');
       } catch {}
 
-      try {
-        // Fetch plans from API
-        const plansRes = await fetch('/api/subscription-plans');
-        if (plansRes.ok) {
-          const data = await plansRes.json();
-          if (data && Array.isArray(data.plans)) {
-            const filtered = data.plans.filter((p: SubscriptionPlan) => !deletedIds.includes(p.id));
-            if (isMounted) {
-              setPlans(filtered);
-              setIsLoading(false);
-            }
-            return;
-          }
-        }
-      } catch (err) {
-        console.warn('Could not fetch plans from API, checking fallback/firestore:', err);
-      }
+      const [apiPlans, cloudPlans] = await Promise.all([
+        fetch(`/api/subscription-plans?_t=${Date.now()}`, { cache: 'no-store' })
+          .then(async (res) => {
+            if (!res.ok) return null;
+            const data = await res.json();
+            return Array.isArray(data?.plans) ? data.plans : null;
+          })
+          .catch(() => null),
+        directFetchSubscriptionPlansFromFirestore().catch(() => null),
+      ]);
 
-      // Check direct firestore
-      try {
-        const cloudPlans = await directFetchSubscriptionPlansFromFirestore();
-        if (cloudPlans && Array.isArray(cloudPlans)) {
-          const filtered = cloudPlans.filter((p) => p.isActive !== false && !deletedIds.includes(p.id));
-          if (isMounted) {
-            setPlans(filtered);
-            setIsLoading(false);
-          }
-          return;
-        }
-      } catch {
-        // Ignore fallback
-      }
+      const source =
+        apiPlans && (apiPlans.length > 0 || !cloudPlans || cloudPlans.length === 0)
+          ? apiPlans
+          : (cloudPlans ? cloudPlans.filter((p) => p.isActive !== false) : null);
 
+      if (source && isMounted) {
+        const filtered = source.filter((p: SubscriptionPlan) => !deletedIds.includes(p.id));
+        setPlans(filtered);
+        try {
+          localStorage.setItem('admin_cached_plans', JSON.stringify(filtered));
+        } catch {}
+      }
       if (isMounted) setIsLoading(false);
     }
 
     async function loadContact() {
       try {
-        const contactRes = await fetch('/api/system/contact');
+        const contactRes = await fetch(`/api/system/contact?_t=${Date.now()}`, { cache: 'no-store' });
         if (contactRes.ok) {
           const cData = await contactRes.json();
-          const list = cData.contactInfo?.whatsappList || [];
+          const list = cData.contactInfo?.whatsappNumbers || cData.contactInfo?.whatsappList || [];
           if (list.length > 0 && list[0].number) {
             const cleanNum = list[0].number.replace(/[^0-9]/g, '');
             if (cleanNum && isMounted) setWhatsappPhone(cleanNum);
@@ -212,7 +202,7 @@ export const SubscriptionPlansSection: React.FC<SubscriptionPlansSectionProps> =
 
   const loadHeaderSettings = async () => {
     try {
-      const res = await fetch('/api/admin/settings/plans-header');
+      const res = await fetch(`/api/admin/settings/plans-header?_t=${Date.now()}`, { cache: 'no-store' });
       if (res.ok) {
         const data = await res.json();
         if (data.title) setCustomHeaderTitle(data.title);
@@ -225,33 +215,49 @@ export const SubscriptionPlansSection: React.FC<SubscriptionPlansSectionProps> =
     loadHeaderSettings();
   }, []);
 
-  useSync(['plans_header', 'all'], () => {
+  useSync(['plans_header', 'system_settings', 'all'], () => {
     loadHeaderSettings();
   });
 
-  useSync(['subscription_plans', 'contact_info', 'all'], async () => {
+  useSync(['subscription_plans', 'contact_info', 'system_settings', 'all'], async () => {
     let deletedIds: string[] = [];
     try {
       deletedIds = JSON.parse(localStorage.getItem('sanad_deleted_plan_ids') || '[]');
     } catch {}
 
-    try {
-      const plansRes = await fetch('/api/subscription-plans');
-      if (plansRes.ok) {
-        const data = await plansRes.json();
-        if (data && Array.isArray(data.plans)) {
-          const filtered = data.plans.filter((p: SubscriptionPlan) => !deletedIds.includes(p.id));
-          setPlans(filtered);
-          return;
-        }
-      }
-    } catch {}
+    const [apiPlans, cloudPlans] = await Promise.all([
+      fetch(`/api/subscription-plans?_t=${Date.now()}`, { cache: 'no-store' })
+        .then(async (res) => {
+          if (!res.ok) return null;
+          const data = await res.json();
+          return Array.isArray(data?.plans) ? data.plans : null;
+        })
+        .catch(() => null),
+      directFetchSubscriptionPlansFromFirestore().catch(() => null),
+    ]);
+
+    const source =
+      apiPlans && (apiPlans.length > 0 || !cloudPlans || cloudPlans.length === 0)
+        ? apiPlans
+        : (cloudPlans ? cloudPlans.filter((p) => p.isActive !== false) : null);
+
+    if (source) {
+      const filtered = source.filter((p: SubscriptionPlan) => !deletedIds.includes(p.id));
+      setPlans(filtered);
+      try {
+        localStorage.setItem('admin_cached_plans', JSON.stringify(filtered));
+      } catch {}
+    }
 
     try {
-      const cloudPlans = await directFetchSubscriptionPlansFromFirestore();
-      if (cloudPlans && Array.isArray(cloudPlans)) {
-        const filtered = cloudPlans.filter((p) => p.isActive !== false && !deletedIds.includes(p.id));
-        setPlans(filtered);
+      const contactRes = await fetch(`/api/system/contact?_t=${Date.now()}`, { cache: 'no-store' });
+      if (contactRes.ok) {
+        const cData = await contactRes.json();
+        const list = cData.contactInfo?.whatsappNumbers || cData.contactInfo?.whatsappList || [];
+        if (list.length > 0 && list[0].number) {
+          const cleanNum = list[0].number.replace(/[^0-9]/g, '');
+          if (cleanNum) setWhatsappPhone(cleanNum);
+        }
       }
     } catch {}
   });

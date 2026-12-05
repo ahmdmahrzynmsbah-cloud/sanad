@@ -23,7 +23,7 @@ import {
 } from 'lucide-react';
 import { PlatformAboutData, AboutSectionCard } from '../types';
 import { useSync, broadcastSync } from '../utils/sync';
-import { directSavePlatformAboutToFirestore } from '../services/clientFirestore';
+import { directSavePlatformAboutToFirestore, directFetchPlatformAboutFromFirestore } from '../services/clientFirestore';
 
 interface AboutPlatformViewProps {
   aboutData?: PlatformAboutData | null;
@@ -134,42 +134,40 @@ export const AboutPlatformView: React.FC<AboutPlatformViewProps> = ({
     setInlineTitle(current.pageHeaderTitle || DEFAULT_ABOUT.pageHeaderTitle!);
   };
 
+  const loadLatestAbout = async () => {
+    const [apiData, directData] = await Promise.all([
+      fetch(`/api/system/about?_t=${Date.now()}`, { cache: 'no-store' })
+        .then((res) => (res.ok ? res.json() : null))
+        .catch(() => null),
+      directFetchPlatformAboutFromFirestore().catch(() => null),
+    ]);
+    const apiTs = apiData?.updatedAt ? new Date(apiData.updatedAt).getTime() : 0;
+    const directTs = directData?.updatedAt ? new Date(directData.updatedAt).getTime() : 0;
+    const best =
+      !apiData ? directData
+      : !directData ? apiData
+      : directTs > apiTs ? directData : apiData;
+
+    if (best && (best.overviewContent || best.pageHeaderTitle)) {
+      setData(best);
+      syncFormFields(best);
+      try {
+        localStorage.setItem('sanad_about_data', JSON.stringify(best));
+      } catch {}
+    }
+  };
+
   useEffect(() => {
     if (aboutData) {
       setData(aboutData);
       syncFormFields(aboutData);
     } else {
-      fetch('/api/system/about')
-        .then((res) => (res.ok ? res.json() : DEFAULT_ABOUT))
-        .then((resData) => {
-          if (resData && (resData.overviewContent || resData.pageHeaderTitle)) {
-            setData(resData);
-            syncFormFields(resData);
-            try {
-              localStorage.setItem('sanad_about_data', JSON.stringify(resData));
-            } catch {}
-          }
-        })
-        .catch(() => {
-          setData(DEFAULT_ABOUT);
-          syncFormFields(DEFAULT_ABOUT);
-        });
+      loadLatestAbout();
     }
   }, [aboutData]);
 
   useSync(['platform_about', 'system_settings', 'all'], () => {
-    fetch('/api/system/about')
-      .then((res) => (res.ok ? res.json() : DEFAULT_ABOUT))
-      .then((resData) => {
-        if (resData && (resData.overviewContent || resData.pageHeaderTitle)) {
-          setData(resData);
-          syncFormFields(resData);
-          try {
-            localStorage.setItem('sanad_about_data', JSON.stringify(resData));
-          } catch {}
-        }
-      })
-      .catch(() => {});
+    loadLatestAbout();
   });
 
   const activeCustomSections = (data.customSections || []).filter(

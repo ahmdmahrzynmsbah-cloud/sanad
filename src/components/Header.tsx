@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   Shield,
   UserCheck,
@@ -69,6 +69,10 @@ export const Header: React.FC<HeaderProps> = ({
   const logoPreset = branding?.logoPreset || 'scale';
   const logoUrl = branding?.logoUrl;
   const logoAccentColor = branding?.logoAccentColor || '#d4af37';
+
+  useEffect(() => {
+    setImageError(false);
+  }, [logoUrl, logoType]);
 
   const canAccessChat = Boolean(
     currentAdmin ||

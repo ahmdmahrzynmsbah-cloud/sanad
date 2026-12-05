@@ -364,18 +364,12 @@ export async function fetchSettingsFromFirestore(): Promise<StoredSettings | nul
   if (!db) return null;
 
   try {
-    const settingsCol = collection(db, 'system_settings');
-    const snapshot = await getDocs(settingsCol);
-    if (snapshot.empty) {
+    const settingsRef = doc(db, 'system_settings', 'general');
+    const docSnap = await getDoc(settingsRef);
+    if (!docSnap.exists()) {
       return null;
     }
-    let found: StoredSettings | null = null;
-    snapshot.forEach((docSnap) => {
-      if (docSnap.id === 'general') {
-        found = docSnap.data() as StoredSettings;
-      }
-    });
-    return found;
+    return docSnap.data() as StoredSettings;
   } catch (err) {
     handleFirestoreError('fetchSettingsFromFirestore', err);
     return null;
@@ -1440,14 +1434,10 @@ export async function fetchPlatformAboutFromFirestore(): Promise<StoredPlatformA
   if (!db) return null;
 
   try {
-    const docSnap = await getDocs(collection(db, 'system_settings'));
-    let found: StoredPlatformAbout | null = null;
-    docSnap.forEach((snap) => {
-      if (snap.id === 'platform_about') {
-        found = snap.data() as StoredPlatformAbout;
-      }
-    });
-    return found;
+    const docRef = doc(db, 'system_settings', 'platform_about');
+    const docSnap = await getDoc(docRef);
+    if (!docSnap.exists()) return null;
+    return docSnap.data() as StoredPlatformAbout;
   } catch (err) {
     handleFirestoreError('fetchPlatformAboutFromFirestore', err);
     return null;
@@ -1544,14 +1534,10 @@ export async function fetchContactInfoFromFirestore(): Promise<StoredContactInfo
   if (!db) return null;
 
   try {
-    const docSnap = await getDocs(collection(db, 'system_settings'));
-    let found: StoredContactInfo | null = null;
-    docSnap.forEach((snap) => {
-      if (snap.id === 'contact_info') {
-        found = snap.data() as StoredContactInfo;
-      }
-    });
-    return found;
+    const docRef = doc(db, 'system_settings', 'contact_info');
+    const docSnap = await getDoc(docRef);
+    if (!docSnap.exists()) return null;
+    return docSnap.data() as StoredContactInfo;
   } catch (err) {
     handleFirestoreError('fetchContactInfoFromFirestore', err);
     return null;
@@ -1961,4 +1947,76 @@ export async function deleteReferenceEvaluationFromFirestore(evalId: string): Pr
   }
 }
 
+export async function fetchProfessionalTypesFromFirestore(): Promise<any[] | null> {
+  if (isQuotaExceeded()) return null;
+  const db = initFirestore();
+  if (!db) return null;
+  try {
+    const docRef = doc(db, 'system_settings', 'professional_types');
+    const docSnap = await getDoc(docRef);
+    if (docSnap.exists()) {
+      const data = docSnap.data();
+      if (data && Array.isArray(data.types)) {
+        return data.types;
+      }
+    }
+    return null;
+  } catch (err) {
+    handleFirestoreError('fetchProfessionalTypesFromFirestore', err);
+    return null;
+  }
+}
 
+export async function saveProfessionalTypesToFirestore(types: any[]): Promise<boolean> {
+  if (isQuotaExceeded()) return false;
+  const db = initFirestore();
+  if (!db) return false;
+  try {
+    const docRef = doc(db, 'system_settings', 'professional_types');
+    await setDoc(docRef, {
+      types: cleanUndefined(types),
+      updatedAt: new Date().toISOString(),
+    }, { merge: true });
+    return true;
+  } catch (err) {
+    handleFirestoreError('saveProfessionalTypesToFirestore', err);
+    return false;
+  }
+}
+
+export async function fetchProfessionalServicesFromFirestore(): Promise<string[] | null> {
+  if (isQuotaExceeded()) return null;
+  const db = initFirestore();
+  if (!db) return null;
+  try {
+    const docRef = doc(db, 'system_settings', 'professional_services');
+    const docSnap = await getDoc(docRef);
+    if (docSnap.exists()) {
+      const data = docSnap.data();
+      if (data && Array.isArray(data.services)) {
+        return data.services;
+      }
+    }
+    return null;
+  } catch (err) {
+    handleFirestoreError('fetchProfessionalServicesFromFirestore', err);
+    return null;
+  }
+}
+
+export async function saveProfessionalServicesToFirestore(services: string[]): Promise<boolean> {
+  if (isQuotaExceeded()) return false;
+  const db = initFirestore();
+  if (!db) return false;
+  try {
+    const docRef = doc(db, 'system_settings', 'professional_services');
+    await setDoc(docRef, {
+      services: cleanUndefined(services),
+      updatedAt: new Date().toISOString(),
+    }, { merge: true });
+    return true;
+  } catch (err) {
+    handleFirestoreError('saveProfessionalServicesToFirestore', err);
+    return false;
+  }
+}

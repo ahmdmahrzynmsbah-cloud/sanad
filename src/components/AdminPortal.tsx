@@ -981,7 +981,6 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ currentAdmin, onLawsUp
 
   // Fetch Settings (Auto-approval & Trial duration & Branding)
   const fetchSettings = async () => {
-    // 0. Load immediately from local cache if present
     if (typeof window !== 'undefined') {
       try {
         const localTrial = localStorage.getItem('sanad_default_trial_days');
@@ -999,71 +998,86 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ currentAdmin, onLawsUp
       } catch {}
     }
 
-    // 1. Direct Cloud Firestore fetch (guaranteed and instant)
-    try {
-      const directSettings = await directFetchSettingsFromFirestore();
-      if (directSettings) {
-        if (typeof directSettings.autoApprove === 'boolean') {
-          setAutoApproveEnabled(directSettings.autoApprove);
-          if (typeof window !== 'undefined') {
-            localStorage.setItem('sanad_auto_approve_enabled', String(directSettings.autoApprove));
-          }
-        }
-        if (typeof directSettings.defaultTrialDays === 'number' && directSettings.defaultTrialDays > 0) {
-          setDefaultTrialDays(directSettings.defaultTrialDays);
-          setEditingTrialDays(directSettings.defaultTrialDays);
-          if (typeof window !== 'undefined') {
-            localStorage.setItem('sanad_default_trial_days', String(directSettings.defaultTrialDays));
-          }
-        }
-        if (directSettings.branding) {
-          applyBrandingState(directSettings.branding);
-        }
+    const [directSettings, apiData] = await Promise.all([
+      directFetchSettingsFromFirestore().catch(() => null),
+      fetch(`/api/admin/settings?_t=${Date.now()}`, { cache: 'no-store' })
+        .then(async (res) => (res.ok ? await res.json() : null))
+        .catch(() => null),
+    ]);
+
+    const directTs = directSettings?.branding?.updatedAt ? new Date(directSettings.branding.updatedAt).getTime() : 0;
+    const apiTs = apiData?.branding?.updatedAt ? new Date(apiData.branding.updatedAt).getTime() : 0;
+    const directHasCustom = Boolean(
+      directSettings?.branding?.logoUrl ||
+      directSettings?.branding?.chatbotLogoUrl ||
+      (directSettings?.branding?.systemName && directSettings.branding.systemName !== 'مساعد الجمارك والضرائب')
+    );
+    const apiHasCustom = Boolean(
+      apiData?.branding?.logoUrl ||
+      apiData?.branding?.chatbotLogoUrl ||
+      (apiData?.branding?.systemName && apiData.branding.systemName !== 'مساعد الجمارك والضرائب')
+    );
+
+    const bestSource =
+      !apiData ? directSettings
+      : !directSettings ? apiData
+      : (directHasCustom && !apiHasCustom) ? directSettings
+      : (apiHasCustom && !directHasCustom) ? apiData
+      : directTs > apiTs ? directSettings : apiData;
+
+    const autoApproveVal = bestSource?.autoApprove ?? apiData?.autoApprove ?? directSettings?.autoApprove;
+    if (typeof autoApproveVal === 'boolean') {
+      setAutoApproveEnabled(autoApproveVal);
+      if (typeof window !== 'undefined') {
+        localStorage.setItem('sanad_auto_approve_enabled', String(autoApproveVal));
       }
-    } catch (fsErr) {
-      console.warn('Direct fetch settings notice:', fsErr);
     }
 
-    // 2. Secondary API fetch
-    try {
-      const res = await fetch('/api/admin/settings');
-      const data = await res.json();
-      if (res.ok && data) {
-        if (typeof data.autoApprove === 'boolean') {
-          setAutoApproveEnabled(data.autoApprove);
-          if (typeof window !== 'undefined') {
-            localStorage.setItem('sanad_auto_approve_enabled', String(data.autoApprove));
-          }
-        }
-        if (typeof data.defaultTrialDays === 'number' && data.defaultTrialDays > 0) {
-          setDefaultTrialDays(data.defaultTrialDays);
-          setEditingTrialDays(data.defaultTrialDays);
-          if (typeof window !== 'undefined') {
-            localStorage.setItem('sanad_default_trial_days', String(data.defaultTrialDays));
-          }
-        }
-        if (data.videos && Array.isArray(data.videos)) {
-          setVideos(data.videos);
-        } else {
-          fetchVideos();
-        }
-
-        if (data.branding) {
-          applyBrandingState(data.branding);
-        }
+    const trialVal = bestSource?.defaultTrialDays ?? apiData?.defaultTrialDays ?? directSettings?.defaultTrialDays;
+    if (typeof trialVal === 'number' && trialVal > 0) {
+      setDefaultTrialDays(trialVal);
+      setEditingTrialDays(trialVal);
+      if (typeof window !== 'undefined') {
+        localStorage.setItem('sanad_default_trial_days', String(trialVal));
       }
-    } catch (err) {
-      console.warn('Failed to fetch settings via API:', err);
+    }
+
+    if (apiData?.videos && Array.isArray(apiData.videos)) {
+      setVideos(apiData.videos);
+    } else {
+      fetchVideos();
+    }
+
+    const chosenBranding = bestSource?.branding || apiData?.branding || directSettings?.branding;
+    if (chosenBranding) {
+      applyBrandingState(chosenBranding);
     }
   };
 
   const fetchBranding = async () => {
     try {
       setBrandingLoading(true);
-      const res = await fetch('/api/system/branding');
-      if (res.ok) {
-        const data = await res.json();
-        applyBrandingState(data);
+      const [apiData, directData] = await Promise.all([
+        fetch(`/api/system/branding?_t=${Date.now()}`, { cache: 'no-store' })
+          .then(async (res) => (res.ok ? await res.json() : null))
+          .catch(() => null),
+        directFetchBrandingFromFirestore().catch(() => null),
+      ]);
+
+      const directTs = directData?.updatedAt ? new Date(directData.updatedAt).getTime() : 0;
+      const apiTs = apiData?.updatedAt ? new Date(apiData.updatedAt).getTime() : 0;
+      const directCustom = Boolean(directData?.logoUrl || directData?.chatbotLogoUrl || (directData?.systemName && directData.systemName !== 'مساعد الجمارك والضرائب'));
+      const apiCustom = Boolean(apiData?.logoUrl || apiData?.chatbotLogoUrl || (apiData?.systemName && apiData.systemName !== 'مساعد الجمارك والضرائب'));
+
+      const best =
+        !apiData ? directData
+        : !directData ? apiData
+        : (directCustom && !apiCustom) ? directData
+        : (apiCustom && !directCustom) ? apiData
+        : directTs > apiTs ? directData : apiData;
+
+      if (best) {
+        applyBrandingState(best);
       }
     } catch (err) {
       console.warn('Failed to fetch branding:', err);
@@ -1465,6 +1479,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ currentAdmin, onLawsUp
       footerSubtext: String(footerSubtextInput || '').trim(),
       footerCopyright: String(footerCopyrightInput || '').trim(),
       footerShowScaleIcon: Boolean(footerShowScaleIconInput),
+      updatedAt: new Date().toISOString(),
     };
 
     // Immediate Local Update & UI broadcast so changes never lag

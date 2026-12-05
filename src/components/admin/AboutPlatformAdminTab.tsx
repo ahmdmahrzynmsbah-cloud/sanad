@@ -174,38 +174,32 @@ export const AboutPlatformAdminTab: React.FC<AboutPlatformAdminTabProps> = ({ on
   // Fetch initial data
   const fetchData = async () => {
     setLoading(true);
-    let loaded = false;
     try {
-      const res = await fetch('/api/system/about');
-      if (res.ok) {
-        const data: PlatformAboutData = await res.json();
-        setOverviewTitle(data.overviewTitle || 'عن منصة «سَنَد»');
-        setOverviewContent(data.overviewContent || '');
-        setVisionTitle(data.visionTitle || 'رؤيتنا (Vision)');
-        setVisionContent(data.visionContent || '');
-        setMissionTitle(data.missionTitle || 'رسالتنا (Mission)');
-        setMissionContent(data.missionContent || '');
-        setCustomSections(data.customSections || []);
-        setUpdatedAt(data.updatedAt);
-        loaded = true;
+      const [apiData, directData] = await Promise.all([
+        fetch(`/api/system/about?_t=${Date.now()}`, { cache: 'no-store' })
+          .then((res) => (res.ok ? res.json() : null))
+          .catch(() => null),
+        directFetchPlatformAboutFromFirestore().catch(() => null),
+      ]);
+
+      const apiTs = apiData?.updatedAt ? new Date(apiData.updatedAt).getTime() : 0;
+      const directTs = directData?.updatedAt ? new Date(directData.updatedAt).getTime() : 0;
+      const best =
+        !apiData ? directData
+        : !directData ? apiData
+        : directTs > apiTs ? directData : apiData;
+
+      if (best) {
+        setOverviewTitle(best.overviewTitle || 'عن منصة «سَنَد»');
+        setOverviewContent(best.overviewContent || '');
+        setVisionTitle(best.visionTitle || 'رؤيتنا (Vision)');
+        setVisionContent(best.visionContent || '');
+        setMissionTitle(best.missionTitle || 'رسالتنا (Mission)');
+        setMissionContent(best.missionContent || '');
+        setCustomSections(best.customSections || []);
+        setUpdatedAt(best.updatedAt);
       }
     } catch {}
-
-    if (!loaded) {
-      try {
-        const direct = await directFetchPlatformAboutFromFirestore();
-        if (direct) {
-          setOverviewTitle(direct.overviewTitle || 'عن منصة «سَنَد»');
-          setOverviewContent(direct.overviewContent || '');
-          setVisionTitle(direct.visionTitle || 'رؤيتنا (Vision)');
-          setVisionContent(direct.visionContent || '');
-          setMissionTitle(direct.missionTitle || 'رسالتنا (Mission)');
-          setMissionContent(direct.missionContent || '');
-          setCustomSections(direct.customSections || []);
-          setUpdatedAt(direct.updatedAt);
-        }
-      } catch {}
-    }
     setLoading(false);
   };
 

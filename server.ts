@@ -92,6 +92,10 @@ import {
   deleteReferenceEvaluationFromFirestore,
   fetchAdminCredentialsFromFirestore,
   saveAdminCredentialsToFirestore,
+  fetchProfessionalTypesFromFirestore,
+  saveProfessionalTypesToFirestore,
+  fetchProfessionalServicesFromFirestore,
+  saveProfessionalServicesToFirestore,
   onDatabaseChange,
   isQuotaExceeded,
 } from './server/firestore.ts';
@@ -214,46 +218,16 @@ app.get(['/api/health', '/health'], (req, res) => {
 });
 
 // --- Cloud Firestore Realtime Sync Engine ---
-let syncPromise: Promise<void> | null = null;
-let lastSyncTime = 0;
-let isSyncInProgress = false;
+const IS_SERVERLESS = Boolean(
+  process.env.VERCEL ||
+  process.env.VERCEL_ENV ||
+  process.env.NOW_REGION ||
+  process.env.AWS_LAMBDA_FUNCTION_NAME ||
+  process.env.NETLIFY
+);
+let lastSettingsRefreshAt = 0;
+let lastCollectionsRefreshAt = 0;
 
-async function ensureDbSynced(force = false) {
-  const now = Date.now();
-  if (isSyncInProgress) return;
-
-  const isStale = lastSyncTime === 0 || (now - lastSyncTime > 180000); // 3-minute cooldown
-  if (force || isStale) {
-    isSyncInProgress = true;
-    syncPromise = syncWithFirestore()
-      .then(() => {
-        lastSyncTime = Date.now();
-      })
-      .catch((err) => {
-        console.error('Firestore background sync failed:', err);
-        lastSyncTime = Date.now();
-      })
-      .finally(() => {
-        isSyncInProgress = false;
-      });
-  }
-
-  // Non-blocking quick wait only on cold boot
-  if (lastSyncTime === 0 && syncPromise) {
-    await Promise.race([
-      syncPromise,
-      new Promise((resolve) => setTimeout(resolve, 1200)),
-    ]);
-  }
-}
-
-// 5. Ensure DB is synchronized from Cloud Firestore on cold start without blocking subsequent requests
-app.use((req, res, next) => {
-  if (lastSyncTime === 0) {
-    ensureDbSynced().catch(() => {});
-  }
-  next();
-});
 
 // Serve static assets from public folder (including pdf.worker.min.mjs)
 const publicDir = path.join(process.cwd(), 'public');
@@ -414,7 +388,41 @@ app.all('/api/sync/pulse', (req, res) => {
     if (col === 'system_settings' || col === 'branding' || col === 'all') {
       fetchSettingsFromFirestore().then((cloudSettings) => {
         if (cloudSettings) {
-          Object.assign(db.settings, cloudSettings);
+          db.settings = {
+            ...DEFAULT_BRANDING,
+            ...(db.settings || {}),
+            ...cloudSettings,
+          };
+          hydrateSectionHeadersFromSettings();
+          lastSettingsRefreshAt = Date.now();
+        }
+      }).catch(() => {});
+    }
+    if (col === 'platform_about' || col === 'system_settings' || col === 'all') {
+      fetchPlatformAboutFromFirestore().then((cloudAbout) => {
+        if (cloudAbout) {
+          db.platformAbout = cloudAbout;
+        }
+      }).catch(() => {});
+    }
+    if (col === 'contact_info' || col === 'system_settings' || col === 'all') {
+      fetchContactInfoFromFirestore().then((cloudContact) => {
+        if (cloudContact) {
+          db.contactInfo = cloudContact;
+        }
+      }).catch(() => {});
+    }
+    if (col === 'professionals_types' || col === 'all') {
+      fetchProfessionalTypesFromFirestore().then((cloudTypes) => {
+        if (cloudTypes && cloudTypes.length > 0) {
+          db.professionalTypes = cloudTypes;
+        }
+      }).catch(() => {});
+    }
+    if (col === 'professionals_services' || col === 'all') {
+      fetchProfessionalServicesFromFirestore().then((cloudServices) => {
+        if (cloudServices && cloudServices.length > 0) {
+          db.professionalServices = cloudServices;
         }
       }).catch(() => {});
     }
@@ -435,28 +443,22 @@ app.all('/api/sync/pulse', (req, res) => {
     }
     if (col === 'videos' || col === 'all') {
       fetchVideosFromFirestore().then((cloudVideos) => {
-        if (cloudVideos && cloudVideos.length > 0) {
+        if (cloudVideos && Array.isArray(cloudVideos)) {
           db.videos = cloudVideos;
         }
       }).catch(() => {});
     }
     if (col === 'professionals' || col === 'all') {
       fetchProfessionalsFromFirestore().then((cloudProfs) => {
-        if (cloudProfs && cloudProfs.length > 0) {
-          const map = new Map<string, any>();
-          (db.professionals || []).forEach((p) => map.set(p.id, p));
-          cloudProfs.forEach((p) => map.set(p.id, p));
-          db.professionals = Array.from(map.values());
+        if (cloudProfs && Array.isArray(cloudProfs)) {
+          db.professionals = cloudProfs.filter((p) => !isFakeProfessional(p));
         }
       }).catch(() => {});
     }
     if (col === 'partners' || col === 'all') {
       fetchPartnersFromFirestore().then((cloudPartners) => {
-        if (cloudPartners && cloudPartners.length > 0) {
-          const map = new Map<string, any>();
-          (db.partners || []).forEach((p) => map.set(p.id, p));
-          cloudPartners.forEach((p) => map.set(p.id, p));
-          db.partners = Array.from(map.values());
+        if (cloudPartners && Array.isArray(cloudPartners)) {
+          db.partners = cloudPartners;
         }
       }).catch(() => {});
     }
@@ -594,6 +596,7 @@ interface DBSettings {
   // Related Sites Header Customization (تخصيص دليل المواقع ذات الصلة)
   relatedSitesHeaderTitle?: string;
   relatedSitesHeaderSubtitle?: string;
+  relatedSitesHeaderExplanation?: string;
   relatedSitesHeaderBadge?: string;
 
   // Partners Header Customization (تخصيص المؤسسات والجهات الشريكة)
@@ -625,6 +628,7 @@ interface DBSettings {
 
   footerCopyright?: string;
   footerShowScaleIcon?: boolean;
+  updatedAt?: string;
 }
 
 const DEFAULT_FOUNDER = {
@@ -955,76 +959,177 @@ function isFakeSupervisor(s: any): boolean {
   return false;
 }
 
-function cleanAllMockAndTestData() {
-  db.users = [];
-  db.supervisors = [];
-  db.laws = [];
-  db.relatedSites = [];
-  db.subscriptionPlans = [];
-  db.partners = [];
-  db.lawRequests = [];
-  db.professionals = [];
-  (db as any).internalMail = [];
-  db.conversations = [];
-  db.videos = [];
-  db.referenceEvaluations = [];
-  db.referenceStats = {};
-  db.deletedLawIds = [];
+function stripFakeLocalData() {
+  db.users = (db.users || []).filter((u) => !isFakeUser(u));
+  db.supervisors = (db.supervisors || []).filter((s) => !isFakeSupervisor(s));
+  db.relatedSites = (db.relatedSites || []).filter(
+    (s) => s && s.id !== 'site-1790978648970-0e3w' && s.title !== 'rgr'
+  );
+  db.subscriptionPlans = (db.subscriptionPlans || []).filter(
+    (p) => p && p.id !== 'plan-1790971519128-uybr' && p.name !== 'الاحتراف'
+  );
+  db.professionals = (db.professionals || []).filter((p) => !isFakeProfessional(p));
 }
 
-async function purgeCloudMockData() {
-  try {
-    const cloudUsers = await fetchUsersFromFirestore();
-    if (cloudUsers && Array.isArray(cloudUsers)) {
-      for (const u of cloudUsers) {
-        if (isFakeUser(u)) {
-          deleteUserFromFirestore(u.id).catch(() => {});
-        }
-      }
-    }
-    const cloudSups = await fetchSupervisorsFromFirestore();
-    if (cloudSups && Array.isArray(cloudSups)) {
-      for (const s of cloudSups) {
-        deleteSupervisorFromFirestore(s.id).catch(() => {});
-      }
-    }
-    const cloudRequests = await fetchLawRequestsFromFirestore();
-    if (cloudRequests && Array.isArray(cloudRequests)) {
-      for (const r of cloudRequests) {
-        deleteLawRequestFromFirestore(r.id).catch(() => {});
-      }
-    }
-    deleteRelatedSiteFromFirestore('site-1790978648970-0e3w').catch(() => {});
-    deleteSubscriptionPlanFromFirestore('plan-1790971519128-uybr').catch(() => {});
-  } catch (err) {
-    console.warn('Background Firestore mock purge notice:', err);
+function buildBrandingPayload(settings: DBSettings | undefined = db.settings) {
+  const s = settings || ({} as DBSettings);
+  return {
+    systemName: s.systemName || DEFAULT_BRANDING.systemName,
+    systemSubtitle: s.systemSubtitle !== undefined ? s.systemSubtitle : DEFAULT_BRANDING.systemSubtitle,
+    systemBadge: s.systemBadge !== undefined ? s.systemBadge : DEFAULT_BRANDING.systemBadge,
+    logoType: s.logoType || DEFAULT_BRANDING.logoType,
+    logoPreset: s.logoPreset || DEFAULT_BRANDING.logoPreset,
+    logoUrl: s.logoUrl || '',
+    logoAccentColor: s.logoAccentColor || DEFAULT_BRANDING.logoAccentColor,
+
+    chatbotLogoUrl: s.chatbotLogoUrl !== undefined ? s.chatbotLogoUrl : DEFAULT_BRANDING.chatbotLogoUrl,
+    chatbotLogoType: s.chatbotLogoType || DEFAULT_BRANDING.chatbotLogoType,
+    chatbotName: s.chatbotName || DEFAULT_BRANDING.chatbotName,
+    chatbotBadge: s.chatbotBadge || DEFAULT_BRANDING.chatbotBadge,
+    showChatbotLogoInHero: s.showChatbotLogoInHero !== false,
+    chatbotLogoShape: s.chatbotLogoShape || DEFAULT_BRANDING.chatbotLogoShape,
+    chatbotLogoWidth: s.chatbotLogoWidth || DEFAULT_BRANDING.chatbotLogoWidth,
+    chatbotLogoBgStyle: s.chatbotLogoBgStyle || DEFAULT_BRANDING.chatbotLogoBgStyle,
+    chatbotLogoPadding: s.chatbotLogoPadding || DEFAULT_BRANDING.chatbotLogoPadding,
+
+    founderName: s.founderName || DEFAULT_FOUNDER.founderName,
+    founderTitle: s.founderTitle || DEFAULT_FOUNDER.founderTitle,
+    founderBio: s.founderBio || DEFAULT_FOUNDER.founderBio,
+    founderPhotoUrl: s.founderPhotoUrl || DEFAULT_FOUNDER.founderPhotoUrl,
+    founderQuote: s.founderQuote || DEFAULT_FOUNDER.founderQuote,
+    siteOverview: s.siteOverview || DEFAULT_FOUNDER.siteOverview,
+
+    authPortalHeaderTop: s.authPortalHeaderTop,
+    authPortalHeaderBottom: s.authPortalHeaderBottom,
+    authPortalTitle: s.authPortalTitle,
+    authPortalSubtitle: s.authPortalSubtitle,
+    authPortalDescription: s.authPortalDescription,
+    authPortalFeature1: s.authPortalFeature1,
+    authPortalFeature2: s.authPortalFeature2,
+    authPortalFeature3: s.authPortalFeature3,
+
+    plansSectionBadge: s.plansSectionBadge || DEFAULT_BRANDING.plansSectionBadge,
+    plansSectionTitle: s.plansSectionTitle || DEFAULT_BRANDING.plansSectionTitle,
+    plansSectionSubtitle: s.plansSectionSubtitle || DEFAULT_BRANDING.plansSectionSubtitle,
+    showPlansSectionInLanding: s.showPlansSectionInLanding !== undefined ? s.showPlansSectionInLanding : (DEFAULT_BRANDING.showPlansSectionInLanding !== false),
+
+    footerText: s.footerText || DEFAULT_BRANDING.footerText,
+    footerSubtext: s.footerSubtext !== undefined ? s.footerSubtext : DEFAULT_BRANDING.footerSubtext,
+    footerCopyright: s.footerCopyright !== undefined ? s.footerCopyright : DEFAULT_BRANDING.footerCopyright,
+    footerShowScaleIcon: s.footerShowScaleIcon !== undefined ? s.footerShowScaleIcon : DEFAULT_BRANDING.footerShowScaleIcon,
+
+    supervisorsHeaderTitle: s.supervisorsHeaderTitle,
+    supervisorsHeaderSubtitle: s.supervisorsHeaderSubtitle,
+    supervisorsHeaderBadge: s.supervisorsHeaderBadge,
+    professionalsHeaderTitle: s.professionalsHeaderTitle,
+    professionalsHeaderSubtitle: s.professionalsHeaderSubtitle,
+    professionalsHeaderBadge: s.professionalsHeaderBadge,
+    relatedSitesHeaderTitle: s.relatedSitesHeaderTitle,
+    relatedSitesHeaderSubtitle: s.relatedSitesHeaderSubtitle,
+    relatedSitesHeaderExplanation: s.relatedSitesHeaderExplanation,
+    relatedSitesHeaderBadge: s.relatedSitesHeaderBadge,
+    partnersHeaderTitle: s.partnersHeaderTitle,
+    partnersHeaderSubtitle: s.partnersHeaderSubtitle,
+    partnersHeaderBadge: s.partnersHeaderBadge,
+    plansHeaderTitle: s.plansHeaderTitle,
+    plansHeaderSubtitle: s.plansHeaderSubtitle,
+    plansHeaderBadge: s.plansHeaderBadge,
+    aboutHeaderTitle: s.aboutHeaderTitle,
+    aboutHeaderSubtitle: s.aboutHeaderSubtitle,
+    aboutHeaderBadge: s.aboutHeaderBadge,
+    portalHeaderTitle: s.portalHeaderTitle,
+    portalHeaderSubtitle: s.portalHeaderSubtitle,
+    mailHeaderTitle: s.mailHeaderTitle,
+    mailHeaderSubtitle: s.mailHeaderSubtitle,
+    adminEmail: s.adminEmail,
+    adminName: s.adminName,
+    updatedAt: s.updatedAt,
+  };
+}
+
+function hydrateSectionHeadersFromSettings() {
+  if (!db.settings) return;
+  if (db.settings.supervisorsHeaderTitle || db.settings.supervisorsHeaderSubtitle || db.settings.supervisorsHeaderBadge) {
+    (db as any).supervisorsHeader = {
+      ...((db as any).supervisorsHeader || {}),
+      ...(db.settings.supervisorsHeaderTitle !== undefined ? { title: db.settings.supervisorsHeaderTitle } : {}),
+      ...(db.settings.supervisorsHeaderSubtitle !== undefined ? { subtitle: db.settings.supervisorsHeaderSubtitle } : {}),
+      ...(db.settings.supervisorsHeaderBadge !== undefined ? { badge: db.settings.supervisorsHeaderBadge } : {}),
+    };
   }
+  if (db.settings.professionalsHeaderTitle || db.settings.professionalsHeaderSubtitle || db.settings.professionalsHeaderBadge) {
+    (db as any).professionalsHeader = {
+      ...((db as any).professionalsHeader || {}),
+      ...(db.settings.professionalsHeaderTitle !== undefined ? { title: db.settings.professionalsHeaderTitle } : {}),
+      ...(db.settings.professionalsHeaderSubtitle !== undefined ? { subtitle: db.settings.professionalsHeaderSubtitle } : {}),
+      ...(db.settings.professionalsHeaderBadge !== undefined ? { badge: db.settings.professionalsHeaderBadge } : {}),
+    };
+  }
+  if (db.settings.relatedSitesHeaderTitle || db.settings.relatedSitesHeaderSubtitle || db.settings.relatedSitesHeaderExplanation || db.settings.relatedSitesHeaderBadge) {
+    (db as any).relatedSitesHeader = {
+      ...((db as any).relatedSitesHeader || {}),
+      ...(db.settings.relatedSitesHeaderTitle !== undefined ? { title: db.settings.relatedSitesHeaderTitle } : {}),
+      ...(db.settings.relatedSitesHeaderSubtitle !== undefined ? { subtitle: db.settings.relatedSitesHeaderSubtitle } : {}),
+      ...(db.settings.relatedSitesHeaderExplanation !== undefined ? { explanationText: db.settings.relatedSitesHeaderExplanation } : {}),
+      ...(db.settings.relatedSitesHeaderBadge !== undefined ? { badge: db.settings.relatedSitesHeaderBadge } : {}),
+    };
+  }
+  if (db.settings.partnersHeaderTitle || db.settings.partnersHeaderSubtitle || db.settings.partnersHeaderBadge) {
+    (db as any).partnersHeader = {
+      ...((db as any).partnersHeader || {}),
+      ...(db.settings.partnersHeaderTitle !== undefined ? { title: db.settings.partnersHeaderTitle } : {}),
+      ...(db.settings.partnersHeaderSubtitle !== undefined ? { subtitle: db.settings.partnersHeaderSubtitle } : {}),
+      ...(db.settings.partnersHeaderBadge !== undefined ? { badge: db.settings.partnersHeaderBadge } : {}),
+    };
+  }
+  if (db.settings.plansHeaderTitle || db.settings.plansHeaderSubtitle || db.settings.plansHeaderBadge) {
+    (db as any).plansHeader = {
+      ...((db as any).plansHeader || {}),
+      ...(db.settings.plansHeaderTitle !== undefined ? { title: db.settings.plansHeaderTitle } : {}),
+      ...(db.settings.plansHeaderSubtitle !== undefined ? { subtitle: db.settings.plansHeaderSubtitle } : {}),
+      ...(db.settings.plansHeaderBadge !== undefined ? { badge: db.settings.plansHeaderBadge } : {}),
+    };
+  }
+  if (db.settings.aboutHeaderTitle || db.settings.aboutHeaderSubtitle || db.settings.aboutHeaderBadge) {
+    (db as any).aboutHeader = {
+      ...((db as any).aboutHeader || {}),
+      ...(db.settings.aboutHeaderTitle !== undefined ? { title: db.settings.aboutHeaderTitle } : {}),
+      ...(db.settings.aboutHeaderSubtitle !== undefined ? { subtitle: db.settings.aboutHeaderSubtitle } : {}),
+      ...(db.settings.aboutHeaderBadge !== undefined ? { badge: db.settings.aboutHeaderBadge } : {}),
+    };
+  }
+  if (db.settings.portalHeaderTitle || db.settings.portalHeaderSubtitle) {
+    (db as any).portalHeader = {
+      ...((db as any).portalHeader || {}),
+      ...(db.settings.portalHeaderTitle !== undefined ? { title: db.settings.portalHeaderTitle } : {}),
+      ...(db.settings.portalHeaderSubtitle !== undefined ? { subtitle: db.settings.portalHeaderSubtitle } : {}),
+    };
+  }
+  if (db.settings.mailHeaderTitle || db.settings.mailHeaderSubtitle) {
+    (db as any).mailHeader = {
+      ...((db as any).mailHeader || {}),
+      ...(db.settings.mailHeaderTitle !== undefined ? { title: db.settings.mailHeaderTitle } : {}),
+      ...(db.settings.mailHeaderSubtitle !== undefined ? { subtitle: db.settings.mailHeaderSubtitle } : {}),
+    };
+  }
+  if (db.settings.adminEmail) (db as any).adminEmail = db.settings.adminEmail;
+  if (db.settings.adminName) (db as any).adminName = db.settings.adminName;
 }
 
-cleanAllMockAndTestData();
-purgeCloudMockData().catch(() => {});
+function hasCustomBrandingFields(s: Partial<DBSettings> | null | undefined): boolean {
+  if (!s) return false;
+  return Boolean(
+    (s.systemName && s.systemName !== DEFAULT_BRANDING.systemName) ||
+    (s.logoType === 'upload' && s.logoUrl) ||
+    (s.logoType === 'url' && s.logoUrl) ||
+    (s.chatbotLogoType === 'upload' && s.chatbotLogoUrl) ||
+    (s.chatbotLogoType === 'url' && s.chatbotLogoUrl) ||
+    (s.founderName && s.founderName !== DEFAULT_FOUNDER.founderName)
+  );
+}
 
-try {
-  Promise.all([
-    fetchUsersFromFirestore().then((cloudUsers) => {
-      if (cloudUsers && Array.isArray(cloudUsers)) {
-        db.users = cloudUsers.filter((u) => !isFakeUser(u));
-      }
-    }),
-    fetchProfessionalsFromFirestore().then((cloudProfs) => {
-      db.professionals = cloudProfs && Array.isArray(cloudProfs) ? cloudProfs.filter((p) => !isFakeProfessional(p)) : [];
-    }),
-    fetchSupervisorsFromFirestore().then((cloudSups) => {
-      db.supervisors = cloudSups && Array.isArray(cloudSups) ? cloudSups.filter((s) => !isFakeSupervisor(s)) : [];
-    }),
-    fetchPartnersFromFirestore().then((cloudPartners) => {
-      db.partners = cloudPartners && Array.isArray(cloudPartners) ? cloudPartners : [];
-    }),
-    fetchRelatedSitesFromFirestore().then((cloudSites) => {
-      db.relatedSites = cloudSites && Array.isArray(cloudSites) ? cloudSites.filter((s) => s && s.id !== 'site-1790978648970-0e3w' && s.title !== 'rgr') : [];
-    }),
-  ]).catch(() => {});
-} catch {}
+stripFakeLocalData();
+hydrateSectionHeadersFromSettings();
 
 
 function saveDB(collectionName: string = 'all') {
@@ -1247,37 +1352,55 @@ async function syncWithFirestore() {
     }
 
     if (cloudSettings) {
-      db.settings = {
-        autoApproveNewUsers: cloudSettings.autoApproveNewUsers !== false,
-        defaultTrialDays: typeof cloudSettings.defaultTrialDays === 'number' ? cloudSettings.defaultTrialDays : 7,
-        trialPolicyEnabled: cloudSettings.trialPolicyEnabled !== false,
-        systemName: cloudSettings.systemName || db.settings?.systemName || DEFAULT_BRANDING.systemName,
-        systemSubtitle: cloudSettings.systemSubtitle || db.settings?.systemSubtitle || DEFAULT_BRANDING.systemSubtitle,
-        systemBadge: cloudSettings.systemBadge || db.settings?.systemBadge || DEFAULT_BRANDING.systemBadge,
-        logoType: cloudSettings.logoType || db.settings?.logoType || DEFAULT_BRANDING.logoType,
-        logoPreset: cloudSettings.logoPreset || db.settings?.logoPreset || DEFAULT_BRANDING.logoPreset,
-        logoUrl: cloudSettings.logoUrl !== undefined ? cloudSettings.logoUrl : (db.settings?.logoUrl || ''),
-        logoAccentColor: cloudSettings.logoAccentColor || db.settings?.logoAccentColor || DEFAULT_BRANDING.logoAccentColor,
-        chatbotLogoUrl: cloudSettings.chatbotLogoUrl !== undefined ? cloudSettings.chatbotLogoUrl : (db.settings?.chatbotLogoUrl || DEFAULT_BRANDING.chatbotLogoUrl),
-        chatbotLogoType: cloudSettings.chatbotLogoType || db.settings?.chatbotLogoType || DEFAULT_BRANDING.chatbotLogoType,
-        chatbotName: cloudSettings.chatbotName || db.settings?.chatbotName || DEFAULT_BRANDING.chatbotName,
-        chatbotBadge: cloudSettings.chatbotBadge || db.settings?.chatbotBadge || DEFAULT_BRANDING.chatbotBadge,
-        showChatbotLogoInHero: cloudSettings.showChatbotLogoInHero !== undefined ? cloudSettings.showChatbotLogoInHero : (db.settings?.showChatbotLogoInHero !== false),
+      const localTs = db.settings?.updatedAt ? new Date(db.settings.updatedAt).getTime() : 0;
+      const cloudTs = cloudSettings.updatedAt ? new Date(cloudSettings.updatedAt).getTime() : 0;
+      const cloudHasBranding = Boolean(
+        cloudSettings.systemName || cloudSettings.logoUrl || cloudSettings.chatbotLogoUrl || cloudSettings.founderName
+      );
+      const localHasCustom = hasCustomBrandingFields(db.settings);
 
-        founderName: cloudSettings.founderName || db.settings?.founderName || DEFAULT_FOUNDER.founderName,
-        founderTitle: cloudSettings.founderTitle || db.settings?.founderTitle || DEFAULT_FOUNDER.founderTitle,
-        founderBio: cloudSettings.founderBio || db.settings?.founderBio || DEFAULT_FOUNDER.founderBio,
-        founderPhotoUrl: cloudSettings.founderPhotoUrl !== undefined ? cloudSettings.founderPhotoUrl : (db.settings?.founderPhotoUrl || DEFAULT_FOUNDER.founderPhotoUrl),
-        founderQuote: cloudSettings.founderQuote || db.settings?.founderQuote || DEFAULT_FOUNDER.founderQuote,
-        siteOverview: cloudSettings.siteOverview || db.settings?.siteOverview || DEFAULT_FOUNDER.siteOverview,
-
-        plansSectionBadge: cloudSettings.plansSectionBadge || db.settings?.plansSectionBadge || DEFAULT_BRANDING.plansSectionBadge,
-        plansSectionTitle: cloudSettings.plansSectionTitle || db.settings?.plansSectionTitle || DEFAULT_BRANDING.plansSectionTitle,
-        plansSectionSubtitle: cloudSettings.plansSectionSubtitle || db.settings?.plansSectionSubtitle || DEFAULT_BRANDING.plansSectionSubtitle,
-        showPlansSectionInLanding: cloudSettings.showPlansSectionInLanding !== undefined ? cloudSettings.showPlansSectionInLanding : (db.settings?.showPlansSectionInLanding !== false),
-      };
-      changed = true;
-      console.log(`✅ Loaded settings from Cloud Firestore.`);
+      if ((!cloudHasBranding && localHasCustom) || (localTs > 0 && localTs > cloudTs)) {
+        // Local db.json holds newer or custom branding that Cloud Firestore hasn't received yet
+        const mergedToCloud = {
+          ...DEFAULT_BRANDING,
+          ...cloudSettings,
+          ...(db.settings || {}),
+          defaultTrialDays: typeof cloudSettings.defaultTrialDays === 'number' && !db.settings?.defaultTrialDays
+            ? cloudSettings.defaultTrialDays
+            : (db.settings?.defaultTrialDays || cloudSettings.defaultTrialDays || 7),
+          updatedAt: db.settings?.updatedAt || new Date().toISOString(),
+        };
+        db.settings = mergedToCloud;
+        hydrateSectionHeadersFromSettings();
+        saveSettingsToFirestore(mergedToCloud).catch((e) =>
+          console.warn('Backfill settings to Firestore notice:', e)
+        );
+        changed = true;
+      } else {
+        // Merge ALL fields from Cloud Firestore without dropping custom shape/header/auth/footer properties
+        db.settings = {
+          ...DEFAULT_BRANDING,
+          ...(db.settings || {}),
+          ...cloudSettings,
+          autoApproveNewUsers: cloudSettings.autoApproveNewUsers !== undefined
+            ? cloudSettings.autoApproveNewUsers !== false
+            : db.settings?.autoApproveNewUsers !== false,
+          defaultTrialDays: typeof cloudSettings.defaultTrialDays === 'number'
+            ? cloudSettings.defaultTrialDays
+            : (db.settings?.defaultTrialDays || 7),
+          trialPolicyEnabled: cloudSettings.trialPolicyEnabled !== undefined
+            ? cloudSettings.trialPolicyEnabled !== false
+            : db.settings?.trialPolicyEnabled !== false,
+        };
+        hydrateSectionHeadersFromSettings();
+        changed = true;
+      }
+      console.log(`✅ Synchronized settings with Cloud Firestore.`);
+    } else if (db.settings && hasCustomBrandingFields(db.settings)) {
+      db.settings.updatedAt = db.settings.updatedAt || new Date().toISOString();
+      saveSettingsToFirestore(db.settings as any).catch((e) =>
+        console.warn('Initial push settings to Firestore notice:', e)
+      );
     }
 
     if (cloudUsers && Array.isArray(cloudUsers)) {
@@ -1294,7 +1417,7 @@ async function syncWithFirestore() {
 
     // If quota hasn't been exceeded, sync remaining collections
     if (!isQuotaExceeded()) {
-      const [cloudAbout, cloudContact, cloudCategories, cloudSupervisors, cloudRelatedSites, cloudPartners, cloudPlans, cloudVideos, cloudLaws, cloudLawRequests] = await Promise.all([
+      const [cloudAbout, cloudContact, cloudCategories, cloudSupervisors, cloudRelatedSites, cloudPartners, cloudPlans, cloudVideos, cloudLaws, cloudLawRequests, cloudProfessionals, cloudProfTypes, cloudProfServices] = await Promise.all([
         fetchPlatformAboutFromFirestore().catch(() => null),
         fetchContactInfoFromFirestore().catch(() => null),
         fetchCategoriesFromFirestore().catch(() => null),
@@ -1305,18 +1428,39 @@ async function syncWithFirestore() {
         fetchVideosFromFirestore().catch(() => null),
         fetchLawsFromFirestore().catch(() => null),
         fetchLawRequestsFromFirestore().catch(() => null),
+        fetchProfessionalsFromFirestore().catch(() => null),
+        fetchProfessionalTypesFromFirestore().catch(() => null),
+        fetchProfessionalServicesFromFirestore().catch(() => null),
       ]);
 
       if (cloudContact) {
-        db.contactInfo = cloudContact;
-        changed = true;
+        const localTs = db.contactInfo?.updatedAt ? new Date(db.contactInfo.updatedAt).getTime() : 0;
+        const cloudTs = cloudContact.updatedAt ? new Date(cloudContact.updatedAt).getTime() : 0;
+        if (localTs > cloudTs && db.contactInfo?.email) {
+          saveContactInfoToFirestore(db.contactInfo).catch(() => {});
+        } else {
+          db.contactInfo = cloudContact;
+          changed = true;
+        }
+      } else if (db.contactInfo && db.contactInfo.email) {
+        saveContactInfoToFirestore(db.contactInfo).catch(() => {});
       }
-      if (cloudVideos) {
-        db.videos = cloudVideos;
-        changed = true;
-      }
+
       if (cloudAbout) {
-        db.platformAbout = cloudAbout;
+        const localTs = db.platformAbout?.updatedAt ? new Date(db.platformAbout.updatedAt).getTime() : 0;
+        const cloudTs = cloudAbout.updatedAt ? new Date(cloudAbout.updatedAt).getTime() : 0;
+        if (localTs > cloudTs && db.platformAbout?.overviewContent) {
+          savePlatformAboutToFirestore(db.platformAbout).catch(() => {});
+        } else {
+          db.platformAbout = cloudAbout;
+          changed = true;
+        }
+      } else if (db.platformAbout && db.platformAbout.overviewContent) {
+        savePlatformAboutToFirestore(db.platformAbout).catch(() => {});
+      }
+
+      if (cloudVideos && Array.isArray(cloudVideos)) {
+        db.videos = cloudVideos;
         changed = true;
       }
       if (cloudLaws && Array.isArray(cloudLaws)) {
@@ -1343,6 +1487,22 @@ async function syncWithFirestore() {
         db.subscriptionPlans = cloudPlans.filter((p) => p && p.id !== 'plan-1790971519128-uybr' && p.name !== 'الاحتراف');
         changed = true;
       }
+      if (cloudProfessionals && Array.isArray(cloudProfessionals)) {
+        db.professionals = cloudProfessionals.filter((p) => !isFakeProfessional(p));
+        changed = true;
+      }
+      if (cloudProfTypes && Array.isArray(cloudProfTypes) && cloudProfTypes.length > 0) {
+        db.professionalTypes = cloudProfTypes;
+        changed = true;
+      } else if (db.professionalTypes && db.professionalTypes.length > 0) {
+        saveProfessionalTypesToFirestore(db.professionalTypes).catch(() => {});
+      }
+      if (cloudProfServices && Array.isArray(cloudProfServices) && cloudProfServices.length > 0) {
+        db.professionalServices = cloudProfServices;
+        changed = true;
+      } else if (db.professionalServices && db.professionalServices.length > 0) {
+        saveProfessionalServicesToFirestore(db.professionalServices).catch(() => {});
+      }
       if (cloudLawRequests && cloudLawRequests.length > 0) {
         cloudLawRequests.forEach((r) => {
           deleteLawRequestFromFirestore(r.id).catch(() => {});
@@ -1352,6 +1512,8 @@ async function syncWithFirestore() {
       }
     }
 
+    lastSettingsRefreshAt = Date.now();
+    lastCollectionsRefreshAt = Date.now();
     if (changed) {
       saveDB();
     }
@@ -1363,6 +1525,7 @@ async function syncWithFirestore() {
 
 let firestoreInitialized = false;
 let firestoreInitPromise: Promise<void> | null = null;
+let settingsRefreshPromise: Promise<void> | null = null;
 
 export async function ensureFirestoreReady() {
   if (firestoreInitialized) return;
@@ -1373,7 +1536,10 @@ export async function ensureFirestoreReady() {
   if (!firestoreInitPromise) {
     firestoreInitPromise = (async () => {
       try {
-        await syncWithFirestore();
+        await Promise.race([
+          syncWithFirestore(),
+          new Promise<void>((r) => setTimeout(r, 6000)),
+        ]);
         firestoreInitialized = true;
       } catch (err) {
         console.warn('ensureFirestoreReady handled notice:', err);
@@ -1384,14 +1550,68 @@ export async function ensureFirestoreReady() {
   return firestoreInitPromise;
 }
 
-// Ensure database is initialized in serverless environments (e.g. Vercel)
-app.use(async (req, res, next) => {
-  try {
-    if (!firestoreInitialized && !isQuotaExceeded()) {
-      await Promise.race([
-        ensureFirestoreReady(),
-        new Promise((r) => setTimeout(r, 400)),
+async function ensureFreshSystemDocs(force = false) {
+  await ensureFirestoreReady();
+  if (isQuotaExceeded()) return;
+  const ttlMs = IS_SERVERLESS ? 10000 : 30000;
+  if (!force && Date.now() - lastSettingsRefreshAt < ttlMs) return;
+  if (settingsRefreshPromise) return settingsRefreshPromise;
+
+  settingsRefreshPromise = (async () => {
+    try {
+      const [cloudSettings, cloudAbout, cloudContact] = await Promise.race([
+        Promise.all([
+          fetchSettingsFromFirestore().catch(() => null),
+          fetchPlatformAboutFromFirestore().catch(() => null),
+          fetchContactInfoFromFirestore().catch(() => null),
+        ]),
+        new Promise<[null, null, null]>((resolve) => setTimeout(() => resolve([null, null, null]), 2500)),
       ]);
+      if (cloudSettings) {
+        const localTs = db.settings?.updatedAt ? new Date(db.settings.updatedAt).getTime() : 0;
+        const cloudTs = cloudSettings.updatedAt ? new Date(cloudSettings.updatedAt).getTime() : 0;
+        const cloudHasBranding = Boolean(
+          cloudSettings.systemName || cloudSettings.logoUrl || cloudSettings.chatbotLogoUrl || cloudSettings.founderName
+        );
+        if (cloudHasBranding && (cloudTs >= localTs || !hasCustomBrandingFields(db.settings))) {
+          db.settings = {
+            ...DEFAULT_BRANDING,
+            ...(db.settings || {}),
+            ...cloudSettings,
+          };
+          hydrateSectionHeadersFromSettings();
+        }
+      }
+      if (cloudAbout) {
+        const localTs = db.platformAbout?.updatedAt ? new Date(db.platformAbout.updatedAt).getTime() : 0;
+        const cloudTs = cloudAbout.updatedAt ? new Date(cloudAbout.updatedAt).getTime() : 0;
+        if (cloudTs >= localTs) {
+          db.platformAbout = cloudAbout;
+        }
+      }
+      if (cloudContact) {
+        const localTs = db.contactInfo?.updatedAt ? new Date(db.contactInfo.updatedAt).getTime() : 0;
+        const cloudTs = cloudContact.updatedAt ? new Date(cloudContact.updatedAt).getTime() : 0;
+        if (cloudTs >= localTs) {
+          db.contactInfo = cloudContact;
+        }
+      }
+      lastSettingsRefreshAt = Date.now();
+    } catch {} finally {
+      settingsRefreshPromise = null;
+    }
+  })();
+  return settingsRefreshPromise;
+}
+
+// Ensure database is initialized before API routes (waits up to 6s on cold boot so initial Vercel requests never return defaults)
+app.use('/api', async (req, res, next) => {
+  try {
+    if (req.path === '/health' || req.path === '/sync' || req.path === '/sync/version') {
+      return next();
+    }
+    if (!firestoreInitialized && !isQuotaExceeded()) {
+      await ensureFirestoreReady();
     }
   } catch (err) {
     // Graceful continuation
@@ -1994,38 +2214,16 @@ app.post('/api/admin/change-password', async (req, res) => {
 });
 
 // Public System Branding & Founder Endpoint
-app.get('/api/system/branding', (req, res) => {
-  res.json({
-    systemName: db.settings?.systemName || DEFAULT_BRANDING.systemName,
-    systemSubtitle: db.settings?.systemSubtitle || DEFAULT_BRANDING.systemSubtitle,
-    systemBadge: db.settings?.systemBadge || DEFAULT_BRANDING.systemBadge,
-    logoType: db.settings?.logoType || DEFAULT_BRANDING.logoType,
-    logoPreset: db.settings?.logoPreset || DEFAULT_BRANDING.logoPreset,
-    logoUrl: db.settings?.logoUrl || '',
-    logoAccentColor: db.settings?.logoAccentColor || DEFAULT_BRANDING.logoAccentColor,
-
-    chatbotLogoUrl: db.settings?.chatbotLogoUrl !== undefined ? db.settings.chatbotLogoUrl : DEFAULT_BRANDING.chatbotLogoUrl,
-    chatbotLogoType: db.settings?.chatbotLogoType || DEFAULT_BRANDING.chatbotLogoType,
-    chatbotName: db.settings?.chatbotName || DEFAULT_BRANDING.chatbotName,
-    chatbotBadge: db.settings?.chatbotBadge || DEFAULT_BRANDING.chatbotBadge,
-    showChatbotLogoInHero: db.settings?.showChatbotLogoInHero !== false,
-
-    founderName: db.settings?.founderName || DEFAULT_FOUNDER.founderName,
-    founderTitle: db.settings?.founderTitle || DEFAULT_FOUNDER.founderTitle,
-    founderBio: db.settings?.founderBio || DEFAULT_FOUNDER.founderBio,
-    founderPhotoUrl: db.settings?.founderPhotoUrl || DEFAULT_FOUNDER.founderPhotoUrl,
-    founderQuote: db.settings?.founderQuote || DEFAULT_FOUNDER.founderQuote,
-    siteOverview: db.settings?.siteOverview || DEFAULT_FOUNDER.siteOverview,
-
-    footerText: db.settings?.footerText || DEFAULT_BRANDING.footerText,
-    footerSubtext: db.settings?.footerSubtext !== undefined ? db.settings.footerSubtext : DEFAULT_BRANDING.footerSubtext,
-    footerCopyright: db.settings?.footerCopyright !== undefined ? db.settings.footerCopyright : DEFAULT_BRANDING.footerCopyright,
-    footerShowScaleIcon: db.settings?.footerShowScaleIcon !== undefined ? db.settings.footerShowScaleIcon : DEFAULT_BRANDING.footerShowScaleIcon,
-  });
+app.get('/api/system/branding', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+  await ensureFreshSystemDocs();
+  res.json(buildBrandingPayload(db.settings));
 });
 
 // Public Platform About & Vision/Mission Endpoint
-app.get('/api/system/about', (req, res) => {
+app.get('/api/system/about', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+  await ensureFreshSystemDocs();
   const about = {
     ...DEFAULT_PLATFORM_ABOUT,
     ...(db.platformAbout || {}),
@@ -2064,12 +2262,13 @@ app.post('/api/system/about', async (req, res) => {
     };
 
     db.platformAbout = updatedAbout;
-    saveDB();
+    lastSettingsRefreshAt = Date.now();
+    saveDB('platform_about');
 
     try {
       await Promise.race([
         savePlatformAboutToFirestore(updatedAbout),
-        new Promise((_, reject) => setTimeout(() => reject(new Error('Firestore about timed out')), 4000)),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('Firestore about timed out')), 8000)),
       ]);
     } catch (fsErr) {
       console.warn('Firestore about sync notice:', fsErr);
@@ -2087,21 +2286,28 @@ app.post('/api/system/about', async (req, res) => {
 });
 
 // Public Contact Us Info Endpoint (أرقام الواتساب والبريد للتواصل)
-app.get('/api/system/contact', (req, res) => {
+app.get('/api/system/contact', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+  await ensureFreshSystemDocs();
   res.json({ contactInfo: db.contactInfo || DEFAULT_CONTACT_INFO });
 });
 
 // Fast Consolidated Admin Initial Data (Single roundtrip for ultra-fast portal load)
 app.get('/api/admin/init', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
   try {
+    await ensureFreshSystemDocs();
     const firestorePromise = Promise.all([
       fetchUsersFromFirestore().catch(() => null),
       fetchProfessionalsFromFirestore().catch(() => null),
       fetchSupervisorsFromFirestore().catch(() => null),
       fetchPartnersFromFirestore().catch(() => null),
       fetchRelatedSitesFromFirestore().catch(() => null),
+      fetchSubscriptionPlansFromFirestore().catch(() => null),
+      fetchVideosFromFirestore().catch(() => null),
+      fetchLawsFromFirestore().catch(() => null),
     ]);
-    const timeoutPromise = new Promise((resolve) => setTimeout(() => resolve([]), 800));
+    const timeoutPromise = new Promise((resolve) => setTimeout(() => resolve([]), 3000));
 
     const results = (await Promise.race([firestorePromise, timeoutPromise])) as any[];
     const cloudUsers = results?.[0];
@@ -2109,46 +2315,40 @@ app.get('/api/admin/init', async (req, res) => {
     const cloudSups = results?.[2];
     const cloudPartners = results?.[3];
     const cloudSites = results?.[4];
+    const cloudPlans = results?.[5];
+    const cloudVideos = results?.[6];
+    const cloudLaws = results?.[7];
 
-    if (cloudUsers && Array.isArray(cloudUsers) && cloudUsers.length > 0) {
-      const validUsers = cloudUsers.filter((u) => !isFakeUser(u));
-      const map = new Map<string, any>();
-      (db.users || []).forEach((u) => map.set(u.id, u));
-      validUsers.forEach((u) => map.set(u.id, u));
-      db.users = Array.from(map.values());
+    if (cloudUsers && Array.isArray(cloudUsers)) {
+      db.users = cloudUsers.filter((u) => !isFakeUser(u));
     }
 
-    if (cloudProfs && Array.isArray(cloudProfs) && cloudProfs.length > 0) {
-      const validProfs = cloudProfs.filter((p) => !isFakeProfessional(p));
-      const map = new Map<string, any>();
-      (db.professionals || []).forEach((p) => map.set(p.id, p));
-      validProfs.forEach((p) => map.set(p.id, p));
-      db.professionals = Array.from(map.values());
+    if (cloudProfs && Array.isArray(cloudProfs)) {
+      db.professionals = cloudProfs.filter((p) => !isFakeProfessional(p));
     }
 
-    if (cloudSups && Array.isArray(cloudSups) && cloudSups.length > 0) {
-      const validSups = cloudSups.filter((s) => !isFakeSupervisor(s));
-      if (validSups.length > 0) {
-        const map = new Map<string, any>();
-        (db.supervisors || []).forEach((s) => map.set(s.id, s));
-        validSups.forEach((s) => map.set(s.id, s));
-        db.supervisors = Array.from(map.values());
-      }
+    if (cloudSups && Array.isArray(cloudSups)) {
+      db.supervisors = cloudSups.filter((s) => !isFakeSupervisor(s));
     }
 
-    if (cloudPartners && Array.isArray(cloudPartners) && cloudPartners.length > 0) {
-      const map = new Map<string, any>();
-      (db.partners || []).forEach((p) => map.set(p.id, p));
-      cloudPartners.forEach((p) => map.set(p.id, p));
-      db.partners = Array.from(map.values());
+    if (cloudPartners && Array.isArray(cloudPartners)) {
+      db.partners = cloudPartners;
     }
 
-    if (cloudSites && Array.isArray(cloudSites) && cloudSites.length > 0) {
-      const validSites = cloudSites.filter((s) => s && s.id !== 'site-1790978648970-0e3w' && s.title !== 'rgr');
-      const map = new Map<string, any>();
-      (db.relatedSites || []).forEach((s) => map.set(s.id, s));
-      validSites.forEach((s) => map.set(s.id, s));
-      db.relatedSites = Array.from(map.values());
+    if (cloudSites && Array.isArray(cloudSites)) {
+      db.relatedSites = cloudSites.filter((s) => s && s.id !== 'site-1790978648970-0e3w' && s.title !== 'rgr');
+    }
+
+    if (cloudPlans && Array.isArray(cloudPlans)) {
+      db.subscriptionPlans = cloudPlans.filter((p) => p && p.id !== 'plan-1790971519128-uybr' && p.name !== 'الاحتراف');
+    }
+
+    if (cloudVideos && Array.isArray(cloudVideos)) {
+      db.videos = cloudVideos;
+    }
+
+    if (cloudLaws && Array.isArray(cloudLaws)) {
+      db.laws = cloudLaws.filter((l) => !db.deletedLawIds?.includes(l.id) && !db.deletedLawIds?.includes(l.title));
     }
   } catch (err) {
     console.error('Error ensuring data for /api/admin/init:', err);
@@ -2162,7 +2362,7 @@ app.get('/api/admin/init', async (req, res) => {
     users: adminUsers,
     laws: (db.laws || [])
       .filter((l) => !db.deletedLawIds?.includes(l.id) && !db.deletedLawIds?.includes(l.title))
-      .map((l) => ({ ...l, content: '' })),
+      .map((l) => ({ ...l, totalChars: (l as any).totalChars || (l.content ? l.content.length : 0), content: '' })),
     deletedLawIds: db.deletedLawIds || [],
     lawRequests: db.lawRequests || [],
     categories: db.categories || [],
@@ -2177,33 +2377,7 @@ app.get('/api/admin/init', async (req, res) => {
     autoApprove: db.settings?.autoApproveNewUsers !== false,
     defaultTrialDays: db.settings?.defaultTrialDays || 7,
     trialPolicyEnabled: db.settings?.trialPolicyEnabled !== false,
-    branding: {
-      systemName: db.settings?.systemName || DEFAULT_BRANDING.systemName,
-      systemSubtitle: db.settings?.systemSubtitle || DEFAULT_BRANDING.systemSubtitle,
-      systemBadge: db.settings?.systemBadge || DEFAULT_BRANDING.systemBadge,
-      logoType: db.settings?.logoType || DEFAULT_BRANDING.logoType,
-      logoPreset: db.settings?.logoPreset || DEFAULT_BRANDING.logoPreset,
-      logoUrl: db.settings?.logoUrl || '',
-      logoAccentColor: db.settings?.logoAccentColor || DEFAULT_BRANDING.logoAccentColor,
-
-      chatbotLogoUrl: db.settings?.chatbotLogoUrl !== undefined ? db.settings.chatbotLogoUrl : DEFAULT_BRANDING.chatbotLogoUrl,
-      chatbotLogoType: db.settings?.chatbotLogoType || DEFAULT_BRANDING.chatbotLogoType,
-      chatbotName: db.settings?.chatbotName || DEFAULT_BRANDING.chatbotName,
-      chatbotBadge: db.settings?.chatbotBadge || DEFAULT_BRANDING.chatbotBadge,
-      showChatbotLogoInHero: db.settings?.showChatbotLogoInHero !== false,
-
-      founderName: db.settings?.founderName || DEFAULT_FOUNDER.founderName,
-      founderTitle: db.settings?.founderTitle || DEFAULT_FOUNDER.founderTitle,
-      founderBio: db.settings?.founderBio || DEFAULT_FOUNDER.founderBio,
-      founderPhotoUrl: db.settings?.founderPhotoUrl || DEFAULT_FOUNDER.founderPhotoUrl,
-      founderQuote: db.settings?.founderQuote || DEFAULT_FOUNDER.founderQuote,
-      siteOverview: db.settings?.siteOverview || DEFAULT_FOUNDER.siteOverview,
-
-      footerText: db.settings?.footerText || DEFAULT_BRANDING.footerText,
-      footerSubtext: db.settings?.footerSubtext !== undefined ? db.settings.footerSubtext : DEFAULT_BRANDING.footerSubtext,
-      footerCopyright: db.settings?.footerCopyright !== undefined ? db.settings.footerCopyright : DEFAULT_BRANDING.footerCopyright,
-      footerShowScaleIcon: db.settings?.footerShowScaleIcon !== undefined ? db.settings.footerShowScaleIcon : DEFAULT_BRANDING.footerShowScaleIcon,
-    },
+    branding: buildBrandingPayload(db.settings),
     systemStatus: {
       status: 'online',
       database: 'Google Cloud Firestore (Enterprise NoSQL)',
@@ -2223,45 +2397,16 @@ app.get('/api/admin/init', async (req, res) => {
 // --- Admin Endpoints ---
 
 // Get admin settings (Auto-approval status, Trial period & Branding & About & Contact)
-app.get('/api/admin/settings', (req, res) => {
+app.get('/api/admin/settings', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+  await ensureFreshSystemDocs();
   res.json({
     autoApprove: db.settings?.autoApproveNewUsers !== false,
     defaultTrialDays: db.settings?.defaultTrialDays || 7,
     trialPolicyEnabled: db.settings?.trialPolicyEnabled !== false,
     platformAbout: db.platformAbout || DEFAULT_PLATFORM_ABOUT,
     contactInfo: db.contactInfo || DEFAULT_CONTACT_INFO,
-    branding: {
-      systemName: db.settings?.systemName || DEFAULT_BRANDING.systemName,
-      systemSubtitle: db.settings?.systemSubtitle || DEFAULT_BRANDING.systemSubtitle,
-      systemBadge: db.settings?.systemBadge || DEFAULT_BRANDING.systemBadge,
-      logoType: db.settings?.logoType || DEFAULT_BRANDING.logoType,
-      logoPreset: db.settings?.logoPreset || DEFAULT_BRANDING.logoPreset,
-      logoUrl: db.settings?.logoUrl || '',
-      logoAccentColor: db.settings?.logoAccentColor || DEFAULT_BRANDING.logoAccentColor,
-
-      chatbotLogoUrl: db.settings?.chatbotLogoUrl !== undefined ? db.settings.chatbotLogoUrl : DEFAULT_BRANDING.chatbotLogoUrl,
-      chatbotLogoType: db.settings?.chatbotLogoType || DEFAULT_BRANDING.chatbotLogoType,
-      chatbotName: db.settings?.chatbotName || DEFAULT_BRANDING.chatbotName,
-      chatbotBadge: db.settings?.chatbotBadge || DEFAULT_BRANDING.chatbotBadge,
-      showChatbotLogoInHero: db.settings?.showChatbotLogoInHero !== false,
-
-      founderName: db.settings?.founderName || DEFAULT_FOUNDER.founderName,
-      founderTitle: db.settings?.founderTitle || DEFAULT_FOUNDER.founderTitle,
-      founderBio: db.settings?.founderBio || DEFAULT_FOUNDER.founderBio,
-      founderPhotoUrl: db.settings?.founderPhotoUrl || DEFAULT_FOUNDER.founderPhotoUrl,
-      founderQuote: db.settings?.founderQuote || DEFAULT_FOUNDER.founderQuote,
-      siteOverview: db.settings?.siteOverview || DEFAULT_FOUNDER.siteOverview,
-
-      plansSectionBadge: db.settings?.plansSectionBadge || DEFAULT_BRANDING.plansSectionBadge,
-      plansSectionTitle: db.settings?.plansSectionTitle || DEFAULT_BRANDING.plansSectionTitle,
-      plansSectionSubtitle: db.settings?.plansSectionSubtitle || DEFAULT_BRANDING.plansSectionSubtitle,
-      showPlansSectionInLanding: db.settings?.showPlansSectionInLanding !== undefined ? db.settings.showPlansSectionInLanding : (DEFAULT_BRANDING.showPlansSectionInLanding !== false),
-
-      footerText: db.settings?.footerText || DEFAULT_BRANDING.footerText,
-      footerSubtext: db.settings?.footerSubtext !== undefined ? db.settings.footerSubtext : DEFAULT_BRANDING.footerSubtext,
-      footerCopyright: db.settings?.footerCopyright !== undefined ? db.settings.footerCopyright : DEFAULT_BRANDING.footerCopyright,
-      footerShowScaleIcon: db.settings?.footerShowScaleIcon !== undefined ? db.settings.footerShowScaleIcon : DEFAULT_BRANDING.footerShowScaleIcon,
-    },
+    branding: buildBrandingPayload(db.settings),
   });
 });
 
@@ -2360,10 +2505,10 @@ app.post('/api/admin/settings/branding', async (req, res, next) => {
     if (showChatbotLogoInHero !== undefined) {
       db.settings.showChatbotLogoInHero = Boolean(showChatbotLogoInHero);
     }
-    if (req.body.chatbotLogoShape) db.settings.chatbotLogoShape = req.body.chatbotLogoShape;
-    if (req.body.chatbotLogoWidth) db.settings.chatbotLogoWidth = req.body.chatbotLogoWidth;
-    if (req.body.chatbotLogoBgStyle) db.settings.chatbotLogoBgStyle = req.body.chatbotLogoBgStyle;
-    if (req.body.chatbotLogoPadding) db.settings.chatbotLogoPadding = req.body.chatbotLogoPadding;
+    if (body?.chatbotLogoShape) db.settings.chatbotLogoShape = body.chatbotLogoShape;
+    if (body?.chatbotLogoWidth) db.settings.chatbotLogoWidth = body.chatbotLogoWidth;
+    if (body?.chatbotLogoBgStyle) db.settings.chatbotLogoBgStyle = body.chatbotLogoBgStyle;
+    if (body?.chatbotLogoPadding) db.settings.chatbotLogoPadding = body.chatbotLogoPadding;
 
     if (founderPhotoUrl !== undefined) {
       if (String(founderPhotoUrl).length > 5000000) {
@@ -2400,112 +2545,32 @@ app.post('/api/admin/settings/branding', async (req, res, next) => {
     if (footerCopyright !== undefined) db.settings.footerCopyright = String(footerCopyright).trim();
     if (footerShowScaleIcon !== undefined) db.settings.footerShowScaleIcon = Boolean(footerShowScaleIcon);
 
-    saveDB();
+    db.settings.updatedAt = new Date().toISOString();
+    lastSettingsRefreshAt = Date.now();
 
+    saveDB('branding');
+    broadcastSync('system_settings');
+
+    const brandingResult = buildBrandingPayload(db.settings);
     const firestorePayload = {
       autoApproveNewUsers: db.settings.autoApproveNewUsers !== false,
       defaultTrialDays: db.settings.defaultTrialDays || 7,
-      trialPolicyEnabled: true,
-      systemName: db.settings.systemName,
-      systemSubtitle: db.settings.systemSubtitle,
-      systemBadge: db.settings.systemBadge,
-      logoType: db.settings.logoType,
-      logoPreset: db.settings.logoPreset,
-      logoUrl: db.settings.logoUrl,
-      logoAccentColor: db.settings.logoAccentColor,
-
-      chatbotLogoUrl: db.settings.chatbotLogoUrl,
-      chatbotLogoType: db.settings.chatbotLogoType,
-      chatbotName: db.settings.chatbotName,
-      chatbotBadge: db.settings.chatbotBadge,
-      showChatbotLogoInHero: db.settings.showChatbotLogoInHero !== false,
-      chatbotLogoShape: db.settings.chatbotLogoShape,
-      chatbotLogoWidth: db.settings.chatbotLogoWidth,
-      chatbotLogoBgStyle: db.settings.chatbotLogoBgStyle,
-      chatbotLogoPadding: db.settings.chatbotLogoPadding,
-
-      founderName: db.settings.founderName,
-      founderTitle: db.settings.founderTitle,
-      founderBio: db.settings.founderBio,
-      founderPhotoUrl: db.settings.founderPhotoUrl,
-      founderQuote: db.settings.founderQuote,
-      siteOverview: db.settings.siteOverview,
-      
-      authPortalHeaderTop: db.settings.authPortalHeaderTop,
-      authPortalHeaderBottom: db.settings.authPortalHeaderBottom,
-      authPortalTitle: db.settings.authPortalTitle,
-      authPortalSubtitle: db.settings.authPortalSubtitle,
-      authPortalDescription: db.settings.authPortalDescription,
-      authPortalFeature1: db.settings.authPortalFeature1,
-      authPortalFeature2: db.settings.authPortalFeature2,
-      authPortalFeature3: db.settings.authPortalFeature3,
-
-      plansSectionBadge: db.settings.plansSectionBadge,
-      plansSectionTitle: db.settings.plansSectionTitle,
-      plansSectionSubtitle: db.settings.plansSectionSubtitle,
-      showPlansSectionInLanding: db.settings.showPlansSectionInLanding !== false,
-
-      footerText: db.settings.footerText,
-      footerSubtext: db.settings.footerSubtext,
-      footerCopyright: db.settings.footerCopyright,
-      footerShowScaleIcon: db.settings.footerShowScaleIcon !== false,
+      trialPolicyEnabled: db.settings.trialPolicyEnabled !== false,
+      ...brandingResult,
+      updatedAt: db.settings.updatedAt,
     };
 
-    // Await cloud Firestore save with a safety timeout so Vercel doesn't freeze in-flight connections
     try {
-      await Promise.race([
+      const saved = await Promise.race([
         saveSettingsToFirestore(firestorePayload),
-        new Promise((_, reject) => setTimeout(() => reject(new Error('Firestore save timed out')), 4000)),
+        new Promise<boolean>((_, reject) => setTimeout(() => reject(new Error('Firestore save timed out')), 8000)),
       ]);
+      if (!saved) {
+        console.warn('Firestore settings cloud save returned false');
+      }
     } catch (fsErr) {
       console.warn('Firestore settings cloud sync notice:', fsErr);
     }
-
-    const brandingResult = {
-      systemName: db.settings.systemName,
-      systemSubtitle: db.settings.systemSubtitle,
-      systemBadge: db.settings.systemBadge,
-      logoType: db.settings.logoType,
-      logoPreset: db.settings.logoPreset,
-      logoUrl: db.settings.logoUrl,
-      logoAccentColor: db.settings.logoAccentColor,
-
-      chatbotLogoUrl: db.settings.chatbotLogoUrl,
-      chatbotLogoType: db.settings.chatbotLogoType,
-      chatbotName: db.settings.chatbotName,
-      chatbotBadge: db.settings.chatbotBadge,
-      showChatbotLogoInHero: db.settings.showChatbotLogoInHero !== false,
-      chatbotLogoShape: db.settings.chatbotLogoShape,
-      chatbotLogoWidth: db.settings.chatbotLogoWidth,
-      chatbotLogoBgStyle: db.settings.chatbotLogoBgStyle,
-      chatbotLogoPadding: db.settings.chatbotLogoPadding,
-
-      founderName: db.settings.founderName,
-      founderTitle: db.settings.founderTitle,
-      founderBio: db.settings.founderBio,
-      founderPhotoUrl: db.settings.founderPhotoUrl,
-      founderQuote: db.settings.founderQuote,
-      siteOverview: db.settings.siteOverview,
-
-      authPortalHeaderTop: db.settings.authPortalHeaderTop,
-      authPortalHeaderBottom: db.settings.authPortalHeaderBottom,
-      authPortalTitle: db.settings.authPortalTitle,
-      authPortalSubtitle: db.settings.authPortalSubtitle,
-      authPortalDescription: db.settings.authPortalDescription,
-      authPortalFeature1: db.settings.authPortalFeature1,
-      authPortalFeature2: db.settings.authPortalFeature2,
-      authPortalFeature3: db.settings.authPortalFeature3,
-
-      plansSectionBadge: db.settings.plansSectionBadge,
-      plansSectionTitle: db.settings.plansSectionTitle,
-      plansSectionSubtitle: db.settings.plansSectionSubtitle,
-      showPlansSectionInLanding: db.settings.showPlansSectionInLanding !== false,
-
-      footerText: db.settings.footerText,
-      footerSubtext: db.settings.footerSubtext,
-      footerCopyright: db.settings.footerCopyright,
-      footerShowScaleIcon: db.settings.footerShowScaleIcon !== false,
-    };
 
     res.json({
       success: true,
@@ -2525,16 +2590,14 @@ app.post('/api/admin/settings/branding', async (req, res, next) => {
 // ----------------------------------------------------
 app.get('/api/supervisors', async (req, res) => {
   res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+  await ensureFirestoreReady();
   try {
     const cloudSups = await Promise.race([
       fetchSupervisorsFromFirestore(),
-      new Promise<null>((resolve) => setTimeout(() => resolve(null), 600)),
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), 2000)),
     ]);
-    if (cloudSups && Array.isArray(cloudSups) && cloudSups.length > 0) {
-      const map = new Map<string, any>();
-      (db.supervisors || []).forEach((s) => map.set(s.id, s));
-      cloudSups.forEach((s) => map.set(s.id, s));
-      db.supervisors = Array.from(map.values());
+    if (cloudSups && Array.isArray(cloudSups)) {
+      db.supervisors = cloudSups.filter((s) => !isFakeSupervisor(s));
     }
   } catch {}
 
@@ -2546,8 +2609,9 @@ app.get('/api/supervisors', async (req, res) => {
 });
 
 // Supervisors Header Customization (العنوان والوصف المخصص)
-app.get('/api/admin/settings/supervisors-header', (req, res) => {
+app.get('/api/admin/settings/supervisors-header', async (req, res) => {
   res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+  await ensureFreshSystemDocs();
   const title = (db as any).supervisorsHeader?.title || db.settings?.supervisorsHeaderTitle || 'إدارة هيئة المشرفين والخبراء القانونيين';
   const subtitle = (db as any).supervisorsHeader?.subtitle || db.settings?.supervisorsHeaderSubtitle || 'يمكنك إضافة صورة المشرف واسمه ونبذة كاملة عن خبراته، ليتم عرضها في الصفحة العامة للمشرفين لكافة الزوار.';
   const badge = (db as any).supervisorsHeader?.badge || db.settings?.supervisorsHeaderBadge || '';
@@ -2571,9 +2635,23 @@ app.post('/api/admin/settings/supervisors-header', async (req, res) => {
     if (badge !== undefined) (db as any).supervisorsHeader.badge = String(badge).trim();
 
     if (!db.settings) db.settings = {} as any;
-    db.settings.supervisorsHeaderTitle = (db as any).supervisorsHeader.title;
-    db.settings.supervisorsHeaderSubtitle = (db as any).supervisorsHeader.subtitle;
-    saveDB();
+    if ((db as any).supervisorsHeader.title !== undefined) db.settings.supervisorsHeaderTitle = (db as any).supervisorsHeader.title;
+    if ((db as any).supervisorsHeader.subtitle !== undefined) db.settings.supervisorsHeaderSubtitle = (db as any).supervisorsHeader.subtitle;
+    if ((db as any).supervisorsHeader.badge !== undefined) db.settings.supervisorsHeaderBadge = (db as any).supervisorsHeader.badge;
+    db.settings.updatedAt = new Date().toISOString();
+    lastSettingsRefreshAt = Date.now();
+    saveDB('branding');
+    broadcastSync('system_settings');
+
+    await Promise.race([
+      saveSettingsToFirestore({
+        supervisorsHeaderTitle: db.settings.supervisorsHeaderTitle,
+        supervisorsHeaderSubtitle: db.settings.supervisorsHeaderSubtitle,
+        supervisorsHeaderBadge: db.settings.supervisorsHeaderBadge,
+        updatedAt: db.settings.updatedAt,
+      } as any),
+      new Promise((r) => setTimeout(r, 6000)),
+    ]).catch(() => {});
 
     res.json({
       success: true,
@@ -2587,8 +2665,9 @@ app.post('/api/admin/settings/supervisors-header', async (req, res) => {
 });
 
 // Professionals Header Customization (تخصيص عنوان ووصف الدليل المهني)
-app.get('/api/admin/settings/professionals-header', (req, res) => {
+app.get('/api/admin/settings/professionals-header', async (req, res) => {
   res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+  await ensureFreshSystemDocs();
   const title = (db as any).professionalsHeader?.title || db.settings?.professionalsHeaderTitle || 'إدارة الدليل المهني (المحاسبين والمدققين والمكاتب)';
   const subtitle = (db as any).professionalsHeader?.subtitle || db.settings?.professionalsHeaderSubtitle || 'إدارة ومراجعة طلبات الانضمام للدليل المهني واعتماد ظهورها أو تعديلها وحذفها.';
   const badge = (db as any).professionalsHeader?.badge || db.settings?.professionalsHeaderBadge || '';
@@ -2612,9 +2691,23 @@ app.post('/api/admin/settings/professionals-header', async (req, res) => {
     if (badge !== undefined) (db as any).professionalsHeader.badge = String(badge).trim();
 
     if (!db.settings) db.settings = {} as any;
-    db.settings.professionalsHeaderTitle = (db as any).professionalsHeader.title;
-    db.settings.professionalsHeaderSubtitle = (db as any).professionalsHeader.subtitle;
-    saveDB();
+    if ((db as any).professionalsHeader.title !== undefined) db.settings.professionalsHeaderTitle = (db as any).professionalsHeader.title;
+    if ((db as any).professionalsHeader.subtitle !== undefined) db.settings.professionalsHeaderSubtitle = (db as any).professionalsHeader.subtitle;
+    if ((db as any).professionalsHeader.badge !== undefined) db.settings.professionalsHeaderBadge = (db as any).professionalsHeader.badge;
+    db.settings.updatedAt = new Date().toISOString();
+    lastSettingsRefreshAt = Date.now();
+    saveDB('branding');
+    broadcastSync('system_settings');
+
+    await Promise.race([
+      saveSettingsToFirestore({
+        professionalsHeaderTitle: db.settings.professionalsHeaderTitle,
+        professionalsHeaderSubtitle: db.settings.professionalsHeaderSubtitle,
+        professionalsHeaderBadge: db.settings.professionalsHeaderBadge,
+        updatedAt: db.settings.updatedAt,
+      } as any),
+      new Promise((r) => setTimeout(r, 6000)),
+    ]).catch(() => {});
 
     res.json({
       success: true,
@@ -2628,8 +2721,9 @@ app.post('/api/admin/settings/professionals-header', async (req, res) => {
 });
 
 // Related Sites Header Customization (تخصيص عنوان ووصف ودليل الشرح لدليل المواقع ذات الصلة)
-app.get('/api/admin/settings/related-sites-header', (req, res) => {
+app.get('/api/admin/settings/related-sites-header', async (req, res) => {
   res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+  await ensureFreshSystemDocs();
   const title = (db as any).relatedSitesHeader?.title || db.settings?.relatedSitesHeaderTitle || 'إدارة دليل المواقع ذات الصلة';
   const subtitle = (db as any).relatedSitesHeader?.subtitle || db.settings?.relatedSitesHeaderSubtitle || 'أضف المواقع الرسمية والتشريعية وصنفها بدقة مع إمكانية عرض وفلترة وإدارة التصنيفات بسهولة.';
   const explanationText = (db as any).relatedSitesHeader?.explanationText || (db.settings as any)?.relatedSitesHeaderExplanation || 'دليل إرشادي شامل للمواقع والمنصات الحكومية والرسمية ذات الصلة بالجمارك والضرائب والتشريعات المالية والتنمية الاقتصادية في دولة فلسطين. توفر هذه الخانة الوصول السريع والمباشر للخدمات والنشرات الرسمية المعتمدة.';
@@ -2655,10 +2749,25 @@ app.post('/api/admin/settings/related-sites-header', async (req, res) => {
     if (badge !== undefined) (db as any).relatedSitesHeader.badge = String(badge).trim();
 
     if (!db.settings) db.settings = {} as any;
-    db.settings.relatedSitesHeaderTitle = (db as any).relatedSitesHeader.title;
-    db.settings.relatedSitesHeaderSubtitle = (db as any).relatedSitesHeader.subtitle;
-    (db.settings as any).relatedSitesHeaderExplanation = (db as any).relatedSitesHeader.explanationText;
-    saveDB();
+    if ((db as any).relatedSitesHeader.title !== undefined) db.settings.relatedSitesHeaderTitle = (db as any).relatedSitesHeader.title;
+    if ((db as any).relatedSitesHeader.subtitle !== undefined) db.settings.relatedSitesHeaderSubtitle = (db as any).relatedSitesHeader.subtitle;
+    if ((db as any).relatedSitesHeader.explanationText !== undefined) (db.settings as any).relatedSitesHeaderExplanation = (db as any).relatedSitesHeader.explanationText;
+    if ((db as any).relatedSitesHeader.badge !== undefined) db.settings.relatedSitesHeaderBadge = (db as any).relatedSitesHeader.badge;
+    db.settings.updatedAt = new Date().toISOString();
+    lastSettingsRefreshAt = Date.now();
+    saveDB('branding');
+    broadcastSync('system_settings');
+
+    await Promise.race([
+      saveSettingsToFirestore({
+        relatedSitesHeaderTitle: db.settings.relatedSitesHeaderTitle,
+        relatedSitesHeaderSubtitle: db.settings.relatedSitesHeaderSubtitle,
+        relatedSitesHeaderExplanation: (db.settings as any).relatedSitesHeaderExplanation,
+        relatedSitesHeaderBadge: db.settings.relatedSitesHeaderBadge,
+        updatedAt: db.settings.updatedAt,
+      } as any),
+      new Promise((r) => setTimeout(r, 6000)),
+    ]).catch(() => {});
 
     res.json({
       success: true,
@@ -2673,8 +2782,9 @@ app.post('/api/admin/settings/related-sites-header', async (req, res) => {
 });
 
 // General Manager / Admin Official Email Customization (تخصيص بريد وسجل المدير العام)
-app.get('/api/admin/settings/admin-email', (req, res) => {
+app.get('/api/admin/settings/admin-email', async (req, res) => {
   res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+  await ensureFreshSystemDocs();
   const email = (db as any).adminEmail || db.settings?.adminEmail || 'admin@sanadtax.ps';
   const name = (db as any).adminName || db.settings?.adminName || 'المدير العام • لوحة التحكم';
   res.json({ email, name });
@@ -2697,7 +2807,21 @@ app.post('/api/admin/settings/admin-email', async (req, res) => {
       if (!db.settings) db.settings = {} as any;
       db.settings.adminName = (db as any).adminName;
     }
-    saveDB();
+    if (!db.settings) db.settings = {} as any;
+    db.settings.updatedAt = new Date().toISOString();
+    lastSettingsRefreshAt = Date.now();
+    saveDB('branding');
+    broadcastSync('system_settings');
+
+    await Promise.race([
+      saveSettingsToFirestore({
+        adminEmail: db.settings.adminEmail,
+        adminName: db.settings.adminName,
+        updatedAt: db.settings.updatedAt,
+      } as any),
+      new Promise((r) => setTimeout(r, 6000)),
+    ]).catch(() => {});
+
     res.json({
       success: true,
       email: (db as any).adminEmail || 'admin@sanadtax.ps',
@@ -2709,8 +2833,9 @@ app.post('/api/admin/settings/admin-email', async (req, res) => {
 });
 
 // Internal Mail Header Customization (تخصيص عنوان ووصف ترويسة البريد والتراسل الداخلي)
-app.get('/api/admin/settings/mail-header', (req, res) => {
+app.get('/api/admin/settings/mail-header', async (req, res) => {
   res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+  await ensureFreshSystemDocs();
   const title = (db as any).mailHeader?.title || db.settings?.mailHeaderTitle || 'بريد التواصل المباشر بين المشرفين والإدارة';
   const subtitle = (db as any).mailHeader?.subtitle || db.settings?.mailHeaderSubtitle || 'إرسال واستقبال التوجيهات الإدارية، اعتماد الملاحظات الفقهية والقانونية، والتدقيق التشاركي بخصوص التشريعات.';
   res.json({ title, subtitle });
@@ -2730,9 +2855,21 @@ app.post('/api/admin/settings/mail-header', async (req, res) => {
     if (subtitle !== undefined) (db as any).mailHeader.subtitle = String(subtitle).trim();
 
     if (!db.settings) db.settings = {} as any;
-    db.settings.mailHeaderTitle = (db as any).mailHeader.title;
-    db.settings.mailHeaderSubtitle = (db as any).mailHeader.subtitle;
-    saveDB();
+    if ((db as any).mailHeader.title !== undefined) db.settings.mailHeaderTitle = (db as any).mailHeader.title;
+    if ((db as any).mailHeader.subtitle !== undefined) db.settings.mailHeaderSubtitle = (db as any).mailHeader.subtitle;
+    db.settings.updatedAt = new Date().toISOString();
+    lastSettingsRefreshAt = Date.now();
+    saveDB('branding');
+    broadcastSync('system_settings');
+
+    await Promise.race([
+      saveSettingsToFirestore({
+        mailHeaderTitle: db.settings.mailHeaderTitle,
+        mailHeaderSubtitle: db.settings.mailHeaderSubtitle,
+        updatedAt: db.settings.updatedAt,
+      } as any),
+      new Promise((r) => setTimeout(r, 6000)),
+    ]).catch(() => {});
 
     res.json({
       success: true,
@@ -2745,8 +2882,9 @@ app.post('/api/admin/settings/mail-header', async (req, res) => {
 });
 
 // Partners Header Customization (تخصيص عنوان ووصف الشركاء والمؤسسات الشريكة)
-app.get('/api/admin/settings/partners-header', (req, res) => {
+app.get('/api/admin/settings/partners-header', async (req, res) => {
   res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+  await ensureFreshSystemDocs();
   const title = (db as any).partnersHeader?.title || db.settings?.partnersHeaderTitle || 'إدارة المؤسسات والجهات الشريكة';
   const subtitle = (db as any).partnersHeader?.subtitle || db.settings?.partnersHeaderSubtitle || 'إضافة وتعديل المؤسسات الشريكة، الجامعات، النقابات، والاتحادات التي تظهر في الواجهة العامة';
   const badge = (db as any).partnersHeader?.badge || db.settings?.partnersHeaderBadge || '';
@@ -2768,9 +2906,23 @@ app.post('/api/admin/settings/partners-header', async (req, res) => {
     if (badge !== undefined) (db as any).partnersHeader.badge = String(badge).trim();
 
     if (!db.settings) db.settings = {} as any;
-    db.settings.partnersHeaderTitle = (db as any).partnersHeader.title;
-    db.settings.partnersHeaderSubtitle = (db as any).partnersHeader.subtitle;
-    saveDB();
+    if ((db as any).partnersHeader.title !== undefined) db.settings.partnersHeaderTitle = (db as any).partnersHeader.title;
+    if ((db as any).partnersHeader.subtitle !== undefined) db.settings.partnersHeaderSubtitle = (db as any).partnersHeader.subtitle;
+    if ((db as any).partnersHeader.badge !== undefined) db.settings.partnersHeaderBadge = (db as any).partnersHeader.badge;
+    db.settings.updatedAt = new Date().toISOString();
+    lastSettingsRefreshAt = Date.now();
+    saveDB('branding');
+    broadcastSync('system_settings');
+
+    await Promise.race([
+      saveSettingsToFirestore({
+        partnersHeaderTitle: db.settings.partnersHeaderTitle,
+        partnersHeaderSubtitle: db.settings.partnersHeaderSubtitle,
+        partnersHeaderBadge: db.settings.partnersHeaderBadge,
+        updatedAt: db.settings.updatedAt,
+      } as any),
+      new Promise((r) => setTimeout(r, 6000)),
+    ]).catch(() => {});
 
     res.json({
       success: true,
@@ -2784,8 +2936,9 @@ app.post('/api/admin/settings/partners-header', async (req, res) => {
 });
 
 // Subscription Plans Header Customization (تخصيص عنوان ووصف خطط وباقات الاشتراك)
-app.get('/api/admin/settings/plans-header', (req, res) => {
+app.get('/api/admin/settings/plans-header', async (req, res) => {
   res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+  await ensureFreshSystemDocs();
   const title = (db as any).plansHeader?.title || db.settings?.plansHeaderTitle || 'إدارة خطط وباقات الاشتراك';
   const subtitle = (db as any).plansHeader?.subtitle || db.settings?.plansHeaderSubtitle || 'تحكم بالأسعار، التفاصيل، المميزات، الخطة المميزة (الأكثر طلباً)، وطرق الاشتراك في الواجهة الرئيسية.';
   const badge = (db as any).plansHeader?.badge || db.settings?.plansHeaderBadge || '';
@@ -2807,9 +2960,23 @@ app.post('/api/admin/settings/plans-header', async (req, res) => {
     if (badge !== undefined) (db as any).plansHeader.badge = String(badge).trim();
 
     if (!db.settings) db.settings = {} as any;
-    db.settings.plansHeaderTitle = (db as any).plansHeader.title;
-    db.settings.plansHeaderSubtitle = (db as any).plansHeader.subtitle;
-    saveDB();
+    if ((db as any).plansHeader.title !== undefined) db.settings.plansHeaderTitle = (db as any).plansHeader.title;
+    if ((db as any).plansHeader.subtitle !== undefined) db.settings.plansHeaderSubtitle = (db as any).plansHeader.subtitle;
+    if ((db as any).plansHeader.badge !== undefined) db.settings.plansHeaderBadge = (db as any).plansHeader.badge;
+    db.settings.updatedAt = new Date().toISOString();
+    lastSettingsRefreshAt = Date.now();
+    saveDB('branding');
+    broadcastSync('system_settings');
+
+    await Promise.race([
+      saveSettingsToFirestore({
+        plansHeaderTitle: db.settings.plansHeaderTitle,
+        plansHeaderSubtitle: db.settings.plansHeaderSubtitle,
+        plansHeaderBadge: db.settings.plansHeaderBadge,
+        updatedAt: db.settings.updatedAt,
+      } as any),
+      new Promise((r) => setTimeout(r, 6000)),
+    ]).catch(() => {});
 
     res.json({
       success: true,
@@ -2823,8 +2990,9 @@ app.post('/api/admin/settings/plans-header', async (req, res) => {
 });
 
 // About Platform Header Customization (تخصيص عنوان ووصف عن المنصة، الرؤية، والرسالة)
-app.get('/api/admin/settings/about-header', (req, res) => {
+app.get('/api/admin/settings/about-header', async (req, res) => {
   res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+  await ensureFreshSystemDocs();
   const title = (db as any).aboutHeader?.title || db.settings?.aboutHeaderTitle || 'إدارة محتوى «عن المنصة، الرؤية، والرسالة»';
   const subtitle = (db as any).aboutHeader?.subtitle || db.settings?.aboutHeaderSubtitle || 'تخصيص النبذة التعريفية لمنظومة «سَنَد»، وصياغة الرؤية والرسالة والأهداف الاستراتيجية التي تظهر للمستخدمين والزوار.';
   const badge = (db as any).aboutHeader?.badge || db.settings?.aboutHeaderBadge || '';
@@ -2846,9 +3014,23 @@ app.post('/api/admin/settings/about-header', async (req, res) => {
     if (badge !== undefined) (db as any).aboutHeader.badge = String(badge).trim();
 
     if (!db.settings) db.settings = {} as any;
-    db.settings.aboutHeaderTitle = (db as any).aboutHeader.title;
-    db.settings.aboutHeaderSubtitle = (db as any).aboutHeader.subtitle;
-    saveDB();
+    if ((db as any).aboutHeader.title !== undefined) db.settings.aboutHeaderTitle = (db as any).aboutHeader.title;
+    if ((db as any).aboutHeader.subtitle !== undefined) db.settings.aboutHeaderSubtitle = (db as any).aboutHeader.subtitle;
+    if ((db as any).aboutHeader.badge !== undefined) db.settings.aboutHeaderBadge = (db as any).aboutHeader.badge;
+    db.settings.updatedAt = new Date().toISOString();
+    lastSettingsRefreshAt = Date.now();
+    saveDB('branding');
+    broadcastSync('system_settings');
+
+    await Promise.race([
+      saveSettingsToFirestore({
+        aboutHeaderTitle: db.settings.aboutHeaderTitle,
+        aboutHeaderSubtitle: db.settings.aboutHeaderSubtitle,
+        aboutHeaderBadge: db.settings.aboutHeaderBadge,
+        updatedAt: db.settings.updatedAt,
+      } as any),
+      new Promise((r) => setTimeout(r, 6000)),
+    ]).catch(() => {});
 
     res.json({
       success: true,
@@ -2862,8 +3044,9 @@ app.post('/api/admin/settings/about-header', async (req, res) => {
 });
 
 // Admin Portal Main Header Customization (نظام الإشراف المركزي وإدارة التشريعات)
-app.get('/api/admin/settings/portal-header', (req, res) => {
+app.get('/api/admin/settings/portal-header', async (req, res) => {
   res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+  await ensureFreshSystemDocs();
   const title = (db as any).portalHeader?.title || db.settings?.portalHeaderTitle || 'نظام الإشراف المركزي وإدارة التشريعات';
   const subtitle = (db as any).portalHeader?.subtitle || db.settings?.portalHeaderSubtitle || 'مراجعة واعتماد طلبات حسابات المستفيدين الجدد، وإدارة نصوص المواد والقوانين المالية والجمركية المحقونة في قاعدة معرفة البوت.';
   res.json({ title, subtitle });
@@ -2883,9 +3066,21 @@ app.post('/api/admin/settings/portal-header', async (req, res) => {
     if (subtitle !== undefined) (db as any).portalHeader.subtitle = String(subtitle).trim();
 
     if (!db.settings) db.settings = {} as any;
-    db.settings.portalHeaderTitle = (db as any).portalHeader.title;
-    db.settings.portalHeaderSubtitle = (db as any).portalHeader.subtitle;
-    saveDB();
+    if ((db as any).portalHeader.title !== undefined) db.settings.portalHeaderTitle = (db as any).portalHeader.title;
+    if ((db as any).portalHeader.subtitle !== undefined) db.settings.portalHeaderSubtitle = (db as any).portalHeader.subtitle;
+    db.settings.updatedAt = new Date().toISOString();
+    lastSettingsRefreshAt = Date.now();
+    saveDB('branding');
+    broadcastSync('system_settings');
+
+    await Promise.race([
+      saveSettingsToFirestore({
+        portalHeaderTitle: db.settings.portalHeaderTitle,
+        portalHeaderSubtitle: db.settings.portalHeaderSubtitle,
+        updatedAt: db.settings.updatedAt,
+      } as any),
+      new Promise((r) => setTimeout(r, 6000)),
+    ]).catch(() => {});
 
     res.json({
       success: true,
@@ -3120,7 +3315,18 @@ app.delete('/api/admin/mail/:id', (req, res) => {
 // ----------------------------------------------------
 // Related Sites Endpoints (مواقع ذات صلة)
 // ----------------------------------------------------
-app.get('/api/related-sites', (req, res) => {
+app.get('/api/related-sites', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+  await ensureFirestoreReady();
+  try {
+    const cloudSites = await Promise.race([
+      fetchRelatedSitesFromFirestore(),
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), 2000)),
+    ]);
+    if (cloudSites && Array.isArray(cloudSites)) {
+      db.relatedSites = cloudSites.filter((s) => s && s.id !== 'site-1790978648970-0e3w' && s.title !== 'rgr');
+    }
+  } catch {}
   if (!db.relatedSites) {
     db.relatedSites = [...DEFAULT_RELATED_SITES];
   }
@@ -3128,7 +3334,18 @@ app.get('/api/related-sites', (req, res) => {
 });
 
 // Get all related site categories with counts
-app.get('/api/related-sites/categories', (req, res) => {
+app.get('/api/related-sites/categories', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+  await ensureFirestoreReady();
+  try {
+    const cloudSites = await Promise.race([
+      fetchRelatedSitesFromFirestore(),
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), 2000)),
+    ]);
+    if (cloudSites && Array.isArray(cloudSites)) {
+      db.relatedSites = cloudSites.filter((s) => s && s.id !== 'site-1790978648970-0e3w' && s.title !== 'rgr');
+    }
+  } catch {}
   if (!db.relatedSites) {
     db.relatedSites = [...DEFAULT_RELATED_SITES];
   }
@@ -3368,16 +3585,14 @@ app.delete('/api/admin/related-sites/:id', async (req, res) => {
 // ----------------------------------------------------
 app.get('/api/partners', async (req, res) => {
   res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+  await ensureFirestoreReady();
   try {
     const cloudPartners = await Promise.race([
       fetchPartnersFromFirestore(),
-      new Promise<null>((resolve) => setTimeout(() => resolve(null), 600)),
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), 2000)),
     ]);
-    if (cloudPartners && Array.isArray(cloudPartners) && cloudPartners.length > 0) {
-      const map = new Map<string, any>();
-      (db.partners || []).forEach((p) => map.set(p.id, p));
-      cloudPartners.forEach((p) => map.set(p.id, p));
-      db.partners = Array.from(map.values());
+    if (cloudPartners && Array.isArray(cloudPartners)) {
+      db.partners = cloudPartners;
     }
   } catch {}
 
@@ -3489,7 +3704,18 @@ app.delete('/api/admin/partners/:id', async (req, res) => {
 // ----------------------------------------------------
 // Subscription Plans Management Endpoints (إدارة باقات وخطط الاشتراك)
 // ----------------------------------------------------
-app.get('/api/subscription-plans', (req, res) => {
+app.get('/api/subscription-plans', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+  await ensureFirestoreReady();
+  try {
+    const cloudPlans = await Promise.race([
+      fetchSubscriptionPlansFromFirestore(),
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), 2000)),
+    ]);
+    if (cloudPlans && Array.isArray(cloudPlans)) {
+      db.subscriptionPlans = cloudPlans.filter((p) => p && p.id !== 'plan-1790971519128-uybr' && p.name !== 'الاحتراف');
+    }
+  } catch {}
   if (db.subscriptionPlans === undefined) {
     db.subscriptionPlans = [...DEFAULT_SUBSCRIPTION_PLANS];
   }
@@ -3733,17 +3959,21 @@ app.post('/api/admin/settings/branding/reset', async (req, res) => {
     }
 
     Object.assign(db.settings, DEFAULT_BRANDING);
-    saveDB();
+    db.settings.updatedAt = new Date().toISOString();
+    lastSettingsRefreshAt = Date.now();
+    saveDB('branding');
+    broadcastSync('system_settings');
 
     try {
       await Promise.race([
         saveSettingsToFirestore({
           autoApproveNewUsers: db.settings.autoApproveNewUsers !== false,
           defaultTrialDays: db.settings.defaultTrialDays || 7,
-          trialPolicyEnabled: true,
+          trialPolicyEnabled: db.settings.trialPolicyEnabled !== false,
           ...DEFAULT_BRANDING,
+          updatedAt: db.settings.updatedAt,
         }),
-        new Promise((_, reject) => setTimeout(() => reject(new Error('Firestore reset timed out')), 4000)),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('Firestore reset timed out')), 8000)),
       ]);
     } catch (fsErr) {
       console.warn('Firestore branding reset notice:', fsErr);
@@ -3752,7 +3982,7 @@ app.post('/api/admin/settings/branding/reset', async (req, res) => {
     res.json({
       success: true,
       message: 'تم استعادة الاسم والشعار الافتراضي للسيستم بنجاح.',
-      branding: DEFAULT_BRANDING,
+      branding: buildBrandingPayload(db.settings),
     });
   } catch (err: any) {
     console.error('Branding reset error:', err);
@@ -3801,12 +4031,14 @@ app.post('/api/admin/settings/about', async (req, res) => {
     };
 
     db.platformAbout = updatedAbout;
-    saveDB();
+    lastSettingsRefreshAt = Date.now();
+    saveDB('platform_about');
+    broadcastSync('system_settings');
 
     try {
       await Promise.race([
         savePlatformAboutToFirestore(updatedAbout),
-        new Promise((_, reject) => setTimeout(() => reject(new Error('Firestore about timed out')), 4000)),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('Firestore about timed out')), 8000)),
       ]);
     } catch (fsErr) {
       console.warn('Firestore about sync notice:', fsErr);
@@ -3827,12 +4059,14 @@ app.post('/api/admin/settings/about', async (req, res) => {
 app.post('/api/admin/settings/about/reset', async (req, res) => {
   try {
     db.platformAbout = { ...DEFAULT_PLATFORM_ABOUT, updatedAt: new Date().toISOString() };
-    saveDB();
+    lastSettingsRefreshAt = Date.now();
+    saveDB('platform_about');
+    broadcastSync('system_settings');
 
     try {
       await Promise.race([
         savePlatformAboutToFirestore(db.platformAbout),
-        new Promise((_, reject) => setTimeout(() => reject(new Error('Firestore about reset timed out')), 4000)),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('Firestore about reset timed out')), 8000)),
       ]);
     } catch (fsErr) {
       console.warn('Firestore about reset notice:', fsErr);
@@ -3895,12 +4129,14 @@ app.post('/api/admin/settings/contact', async (req, res) => {
     };
 
     db.contactInfo = updatedContact;
-    saveDB();
+    lastSettingsRefreshAt = Date.now();
+    saveDB('contact_info');
+    broadcastSync('system_settings');
 
     try {
       await Promise.race([
         saveContactInfoToFirestore(updatedContact),
-        new Promise((_, reject) => setTimeout(() => reject(new Error('Firestore contact timed out')), 4000)),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('Firestore contact timed out')), 8000)),
       ]);
     } catch (fsErr) {
       console.warn('Firestore contact sync notice:', fsErr);
@@ -3921,12 +4157,14 @@ app.post('/api/admin/settings/contact', async (req, res) => {
 app.post('/api/admin/settings/contact/reset', async (req, res) => {
   try {
     db.contactInfo = { ...DEFAULT_CONTACT_INFO, updatedAt: new Date().toISOString() };
-    saveDB();
+    lastSettingsRefreshAt = Date.now();
+    saveDB('contact_info');
+    broadcastSync('system_settings');
 
     try {
       await Promise.race([
         saveContactInfoToFirestore(db.contactInfo),
-        new Promise((_, reject) => setTimeout(() => reject(new Error('Firestore contact reset timed out')), 4000)),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('Firestore contact reset timed out')), 8000)),
       ]);
     } catch (fsErr) {
       console.warn('Firestore contact reset notice:', fsErr);
@@ -3962,16 +4200,20 @@ app.post('/api/admin/settings/trial', async (req, res) => {
       db.settings = { autoApproveNewUsers: true, defaultTrialDays: 7, trialPolicyEnabled: true };
     }
     db.settings.defaultTrialDays = days;
-    saveDB();
+    db.settings.updatedAt = new Date().toISOString();
+    lastSettingsRefreshAt = Date.now();
+    saveDB('settings');
+    broadcastSync('system_settings');
 
     try {
       await Promise.race([
         saveSettingsToFirestore({
           autoApproveNewUsers: db.settings.autoApproveNewUsers !== false,
           defaultTrialDays: days,
-          trialPolicyEnabled: true,
+          trialPolicyEnabled: db.settings.trialPolicyEnabled !== false,
+          updatedAt: db.settings.updatedAt,
         }),
-        new Promise((_, reject) => setTimeout(() => reject(new Error('Firestore trial timed out')), 4000)),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('Firestore trial timed out')), 8000)),
       ]);
     } catch (fsErr) {
       console.warn('Firestore trial sync notice:', fsErr);
@@ -4002,16 +4244,20 @@ app.post('/api/admin/settings/auto-approve', async (req, res) => {
       db.settings = { autoApproveNewUsers: true, defaultTrialDays: 7, trialPolicyEnabled: true };
     }
     db.settings.autoApproveNewUsers = Boolean(enabled);
-    saveDB();
+    db.settings.updatedAt = new Date().toISOString();
+    lastSettingsRefreshAt = Date.now();
+    saveDB('settings');
+    broadcastSync('system_settings');
 
     try {
       await Promise.race([
         saveSettingsToFirestore({
           autoApproveNewUsers: db.settings.autoApproveNewUsers,
           defaultTrialDays: db.settings.defaultTrialDays || 7,
-          trialPolicyEnabled: true,
+          trialPolicyEnabled: db.settings.trialPolicyEnabled !== false,
+          updatedAt: db.settings.updatedAt,
         }),
-        new Promise((_, reject) => setTimeout(() => reject(new Error('Firestore auto-approve timed out')), 4000)),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('Firestore auto-approve timed out')), 8000)),
       ]);
     } catch (fsErr) {
       console.warn('Firestore auto-approve sync notice:', fsErr);
@@ -5270,7 +5516,22 @@ function isDuplicateLawServer(candidate: { title?: string; sourceFileName?: stri
 }
 
 // Get all laws with pagination support
-app.get('/api/laws', (req, res) => {
+app.get('/api/laws', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+  await ensureFirestoreReady();
+  if (IS_SERVERLESS || Date.now() - lastCollectionsRefreshAt > 30000) {
+    try {
+      const cloudLaws = await Promise.race([
+        fetchLawsFromFirestore(),
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), 2000)),
+      ]);
+      if (cloudLaws && Array.isArray(cloudLaws)) {
+        db.laws = cloudLaws.filter((l) => !db.deletedLawIds?.includes(l.id) && !db.deletedLawIds?.includes(l.title));
+        lastCollectionsRefreshAt = Date.now();
+      }
+    } catch {}
+  }
+
   const page = req.query.page ? parseInt(req.query.page as string, 10) : undefined;
   const limit = req.query.limit ? parseInt(req.query.limit as string, 10) : undefined;
   const category = req.query.category as string;
@@ -5478,9 +5739,18 @@ app.post('/api/admin/laws/wipe-all', async (req, res) => {
 // Master wipe endpoint to empty all system data
 app.post('/api/admin/system/wipe-all', async (req, res) => {
   try {
-    cleanAllMockAndTestData();
+    db.laws = [];
+    db.deletedLawIds = [];
+    db.users = [];
+    db.supervisors = [];
+    db.relatedSites = [];
+    db.partners = [];
+    db.subscriptionPlans = [];
+    db.lawRequests = [];
+    db.professionals = [];
+    cachedIndexedChunks = null;
+    stripFakeLocalData();
     saveDB('all');
-    purgeCloudMockData().catch(() => {});
     broadcastSync('all');
     res.json({ success: true, message: 'تم إفراغ ومسح كافة بيانات المنظومة بالكامل بنجاح' });
   } catch (err: any) {
@@ -5903,7 +6173,18 @@ app.delete('/api/law-requests/:id', async (req, res) => {
 });
 
 // Categories Endpoints (Dynamic Legal Categories)
-app.get('/api/categories', (req, res) => {
+app.get('/api/categories', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+  await ensureFirestoreReady();
+  try {
+    const cloudCategories = await Promise.race([
+      fetchCategoriesFromFirestore(),
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), 2000)),
+    ]);
+    if (cloudCategories && Array.isArray(cloudCategories) && cloudCategories.length > 0) {
+      db.categories = cloudCategories;
+    }
+  } catch {}
   if (!db.categories || db.categories.length === 0) {
     db.categories = [...DEFAULT_CATEGORIES];
   }
@@ -7697,8 +7978,18 @@ app.use((err: any, req: express.Request, res: express.Response, next: express.Ne
 
   // Vite middleware & Static serving (Standalone execution only)
 // Videos endpoints
-app.get('/api/videos', (req, res) => {
+app.get('/api/videos', async (req, res) => {
   res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+  await ensureFirestoreReady();
+  try {
+    const cloudVideos = await Promise.race([
+      fetchVideosFromFirestore(),
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), 2000)),
+    ]);
+    if (cloudVideos && Array.isArray(cloudVideos)) {
+      db.videos = cloudVideos;
+    }
+  } catch {}
   const videos = db.videos || [];
   res.json({ ok: true, videos });
 });
@@ -7774,7 +8065,18 @@ const DEFAULT_PROFESSIONAL_TYPES = [
   },
 ];
 
-app.get('/api/professionals/types', (req, res) => {
+app.get('/api/professionals/types', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+  await ensureFirestoreReady();
+  try {
+    const cloudTypes = await Promise.race([
+      fetchProfessionalTypesFromFirestore(),
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), 2000)),
+    ]);
+    if (cloudTypes && Array.isArray(cloudTypes) && cloudTypes.length > 0) {
+      db.professionalTypes = cloudTypes;
+    }
+  } catch {}
   if (!db.professionalTypes || !Array.isArray(db.professionalTypes) || db.professionalTypes.length === 0) {
     db.professionalTypes = [...DEFAULT_PROFESSIONAL_TYPES];
   }
@@ -7787,6 +8089,10 @@ app.post('/api/admin/professionals/types', async (req, res) => {
     if (Array.isArray(types)) {
       db.professionalTypes = types;
       saveDB('settings');
+      await Promise.race([
+        saveProfessionalTypesToFirestore(db.professionalTypes),
+        new Promise((r) => setTimeout(r, 5000)),
+      ]).catch(() => {});
       broadcastSync('professionals_types');
       return res.json({ success: true, types: db.professionalTypes });
     }
@@ -7807,6 +8113,10 @@ app.post('/api/admin/professionals/types', async (req, res) => {
         db.professionalTypes.push(newType);
       }
       saveDB('settings');
+      await Promise.race([
+        saveProfessionalTypesToFirestore(db.professionalTypes),
+        new Promise((r) => setTimeout(r, 5000)),
+      ]).catch(() => {});
       broadcastSync('professionals_types');
       return res.json({ success: true, type: newType, types: db.professionalTypes });
     }
@@ -7816,11 +8126,15 @@ app.post('/api/admin/professionals/types', async (req, res) => {
   }
 });
 
-app.delete('/api/admin/professionals/types/:id', (req, res) => {
+app.delete('/api/admin/professionals/types/:id', async (req, res) => {
   const { id } = req.params;
   if (!db.professionalTypes) db.professionalTypes = [...DEFAULT_PROFESSIONAL_TYPES];
   db.professionalTypes = db.professionalTypes.filter((t: any) => t.id !== id);
   saveDB('settings');
+  await Promise.race([
+    saveProfessionalTypesToFirestore(db.professionalTypes),
+    new Promise((r) => setTimeout(r, 5000)),
+  ]).catch(() => {});
   broadcastSync('professionals_types');
   res.json({ success: true, message: 'تم حذف المسمى بنجاح', types: db.professionalTypes });
 });
@@ -7843,7 +8157,18 @@ const DEFAULT_PROFESSIONAL_SERVICES = [
   'استشارات تمويل وإدارة مالية',
 ];
 
-app.get('/api/professionals/services', (req, res) => {
+app.get('/api/professionals/services', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+  await ensureFirestoreReady();
+  try {
+    const cloudServices = await Promise.race([
+      fetchProfessionalServicesFromFirestore(),
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), 2000)),
+    ]);
+    if (cloudServices && Array.isArray(cloudServices) && cloudServices.length > 0) {
+      db.professionalServices = cloudServices;
+    }
+  } catch {}
   if (!db.professionalServices || !Array.isArray(db.professionalServices) || db.professionalServices.length === 0) {
     db.professionalServices = [...DEFAULT_PROFESSIONAL_SERVICES];
   }
@@ -7856,6 +8181,10 @@ app.post('/api/admin/professionals/services', async (req, res) => {
     if (Array.isArray(services)) {
       db.professionalServices = services.map((s) => String(s).trim()).filter(Boolean);
       saveDB('settings');
+      await Promise.race([
+        saveProfessionalServicesToFirestore(db.professionalServices),
+        new Promise((r) => setTimeout(r, 5000)),
+      ]).catch(() => {});
       broadcastSync('professionals_services');
       return res.json({ success: true, services: db.professionalServices });
     }
@@ -7870,21 +8199,20 @@ app.post('/api/admin/professionals/services', async (req, res) => {
 // ==========================================
 app.get('/api/professionals', async (req, res) => {
   res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+  await ensureFirestoreReady();
   if (!db.professionals) {
     db.professionals = [];
   }
 
-  // Quick background sync with Firestore if empty
-  if (db.professionals.length === 0) {
-    try {
-      const cloudProfs = await fetchProfessionalsFromFirestore().catch(() => null);
-      if (cloudProfs && Array.isArray(cloudProfs) && cloudProfs.length > 0) {
-        const map = new Map<string, any>();
-        cloudProfs.forEach((p) => map.set(p.id, p));
-        db.professionals = Array.from(map.values());
-      }
-    } catch {}
-  }
+  try {
+    const cloudProfs = await Promise.race([
+      fetchProfessionalsFromFirestore(),
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), 2000)),
+    ]);
+    if (cloudProfs && Array.isArray(cloudProfs)) {
+      db.professionals = cloudProfs.filter((p) => !isFakeProfessional(p));
+    }
+  } catch {}
 
   const mockProfIds = ['prof-firm-1', 'prof-firm-2', 'prof-firm-3', 'prof-firm-4', 'prof-auditor-1', 'prof-auditor-2', 'prof-auditor-3', 'prof-accountant-1', 'prof-accountant-2', 'prof-accountant-3'];
   let realOnly = db.professionals.filter(p => p && p.name && !mockProfIds.includes(p.id));

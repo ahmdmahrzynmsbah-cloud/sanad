@@ -1269,15 +1269,9 @@ export async function directFetchSettingsFromFirestore(): Promise<{ autoApprove?
   if (!db) return null;
 
   try {
-    const settingsCol = collection(db, 'system_settings');
-    const snapshot = await getDocs(settingsCol);
-    let found: any = null;
-    snapshot.forEach((docSnap) => {
-      if (docSnap.id === 'general') {
-        found = docSnap.data();
-      }
-    });
-    if (found) {
+    const snap = await getDoc(doc(db, 'system_settings', 'general'));
+    if (snap.exists()) {
+      const found: any = snap.data();
       return {
         autoApprove: typeof found.autoApproveNewUsers === 'boolean' ? found.autoApproveNewUsers : undefined,
         defaultTrialDays: typeof found.defaultTrialDays === 'number' ? found.defaultTrialDays : undefined,
@@ -1296,15 +1290,8 @@ export async function directFetchBrandingFromFirestore(): Promise<any | null> {
   if (!db) return null;
 
   try {
-    const settingsCol = collection(db, 'system_settings');
-    const snapshot = await getDocs(settingsCol);
-    let found: any = null;
-    snapshot.forEach((docSnap) => {
-      if (docSnap.id === 'general') {
-        found = docSnap.data();
-      }
-    });
-    return found;
+    const snap = await getDoc(doc(db, 'system_settings', 'general'));
+    return snap.exists() ? snap.data() : null;
   } catch (err) {
     handleClientFirestoreError('directFetchBrandingFromFirestore', err);
     return null;
@@ -1336,15 +1323,8 @@ export async function directFetchPlatformAboutFromFirestore(): Promise<any | nul
   if (!db) return null;
 
   try {
-    const settingsCol = collection(db, 'system_settings');
-    const snapshot = await getDocs(settingsCol);
-    let found: any = null;
-    snapshot.forEach((docSnap) => {
-      if (docSnap.id === 'platform_about') {
-        found = docSnap.data();
-      }
-    });
-    return found;
+    const snap = await getDoc(doc(db, 'system_settings', 'platform_about'));
+    return snap.exists() ? snap.data() : null;
   } catch (err) {
     handleClientFirestoreError('directFetchPlatformAboutFromFirestore', err);
     return null;
@@ -1376,15 +1356,8 @@ export async function directFetchContactInfoFromFirestore(): Promise<any | null>
   if (!db) return null;
 
   try {
-    const settingsCol = collection(db, 'system_settings');
-    const snapshot = await getDocs(settingsCol);
-    let found: any = null;
-    snapshot.forEach((docSnap) => {
-      if (docSnap.id === 'contact_info') {
-        found = docSnap.data();
-      }
-    });
-    return found;
+    const snap = await getDoc(doc(db, 'system_settings', 'contact_info'));
+    return snap.exists() ? snap.data() : null;
   } catch (err) {
     handleClientFirestoreError('directFetchContactInfoFromFirestore', err);
     return null;
@@ -2396,6 +2369,7 @@ export function setupFirestoreRealtimeListeners(onUpdate: (collectionName: strin
   if (!db) return () => {};
 
   const unsubscribers: (() => void)[] = [];
+  const debounceTimers: Record<string, any> = {};
   const collectionsToWatch = [
     'supervisors',
     'professionals',
@@ -2409,25 +2383,48 @@ export function setupFirestoreRealtimeListeners(onUpdate: (collectionName: strin
     'videos',
   ];
 
+  const emitUpdate = (colName: string) => {
+    if (debounceTimers[colName]) clearTimeout(debounceTimers[colName]);
+    debounceTimers[colName] = setTimeout(() => {
+      onUpdate(colName);
+      if (colName === 'system_settings') {
+        onUpdate('branding');
+        onUpdate('platform_about');
+        onUpdate('contact_info');
+        onUpdate('supervisors_header');
+        onUpdate('related_sites_header');
+        onUpdate('partners_header');
+        onUpdate('plans_header');
+        onUpdate('about_header');
+      }
+    }, 150);
+  };
+
   collectionsToWatch.forEach((colName) => {
     try {
       const colRef = collection(db, colName);
+      let isFirstEmission = true;
       const unsub = onSnapshot(
         colRef,
         () => {
-          onUpdate(colName);
+          if (isFirstEmission) {
+            isFirstEmission = false;
+            return;
+          }
+          emitUpdate(colName);
         },
         (error) => {
           handleClientFirestoreError(`onSnapshot:${colName}`, error);
         }
       );
       unsubscribers.push(unsub);
-    } catch (err) {
+    } catch {
       // Ignore initial setup errors
     }
   });
 
   return () => {
+    Object.values(debounceTimers).forEach((t) => clearTimeout(t));
     unsubscribers.forEach((unsub) => {
       try {
         unsub();
