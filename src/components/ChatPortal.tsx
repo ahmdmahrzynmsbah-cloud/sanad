@@ -309,7 +309,8 @@ export const ChatPortal: React.FC<ChatPortalProps> = ({
       const res = await fetch('/api/laws');
       if (res.ok) {
         const data = await res.json();
-        if (Array.isArray(data)) setLawsList(data);
+        const list = Array.isArray(data) ? data : (Array.isArray(data?.laws) ? data.laws : []);
+        if (list.length > 0) setLawsList(list);
       }
     } catch (e) {
       console.warn('Could not load laws for citations:', e);

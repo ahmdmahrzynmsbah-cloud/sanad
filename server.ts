@@ -4798,12 +4798,42 @@ async function handleParseMediaOrPdf(req: any, res: any) {
 app.post('/api/admin/parse-pdf', handleParseMediaOrPdf);
 app.post('/api/admin/parse-image', handleParseMediaOrPdf);
 
-// Page-by-page scanned/corrupted-CMap PDF Vision OCR endpoint (high-speed Flash Lite + Hydrogen fallback)
+// Track models whose daily quota is exhausted so we don't spam 429 requests against them
+const dailyQuotaCooldownUntil = new Map<string, number>();
+
+function extractRetryDelayMs(errMsg: string): { isDailyQuota: boolean; waitMs: number } {
+  const isDailyQuota = /PerDay|RequestsPerDay/i.test(errMsg);
+  let waitMs = 1500;
+  const secMatch = errMsg.match(/retry in\s+([\d.]+)s/i) || errMsg.match(/"retryDelay"\s*:\s*"(\d+)s"/i);
+  if (secMatch) {
+    const parsedSec = parseFloat(secMatch[1]);
+    if (!Number.isNaN(parsedSec) && parsedSec > 0) {
+      waitMs = Math.min(22000, Math.ceil(parsedSec * 1000) + 500);
+    }
+  }
+  return { isDailyQuota, waitMs };
+}
+
+// Batched scanned/corrupted-CMap PDF Vision OCR endpoint:
+// Sends all pages in the batch (e.g. 6 pages) inside ONE structured Gemini multimodal request
+// to maximize speed and stay comfortably inside Gemini API RPM/RPD quotas.
 app.post('/api/admin/parse-pages', async (req, res) => {
   try {
     const { pages, fileName } = req.body || {};
     if (!Array.isArray(pages) || pages.length === 0) {
       return res.status(400).json({ error: 'لم يتم إرسال صور الصفحات' });
+    }
+
+    const validInputPages = pages
+      .map((p: any) => ({
+        pageNum: Number(p?.pageNum) || 1,
+        base64Data: String(p?.base64Data || ''),
+        mimeType: String(p?.mimeType || 'image/jpeg'),
+      }))
+      .filter((p) => p.base64Data.length > 0);
+
+    if (validInputPages.length === 0) {
+      return res.status(400).json({ error: 'صور الصفحات المرسلة فارغة' });
     }
 
     const ai = getGemini();
@@ -4815,90 +4845,181 @@ app.post('/api/admin/parse-pages', async (req, res) => {
       { category: 'HARM_CATEGORY_DANGEROUS_CONTENT' as any, threshold: 'BLOCK_NONE' as any },
     ];
 
-    const pageResults = await Promise.all(
-      pages.map(async (p: any) => {
-        const pageNum = Number(p?.pageNum) || 1;
-        const base64Data = String(p?.base64Data || '');
-        const mimeType = String(p?.mimeType || 'image/jpeg');
-        if (!base64Data) return null;
+    let lastUpstreamError = '';
+    let lastHttpStatus = 500;
 
-        let pageText = '';
-        let apiSucceeded = false;
-        let usedModel = candidateModels[0];
+    const runMultiPageVisionBatch = async (
+      batchPages: { pageNum: number; base64Data: string; mimeType: string }[]
+    ): Promise<{ results: Map<number, string>; apiSucceeded: boolean; usedModel: string; quotaBlocked: boolean }> => {
+      const results = new Map<number, string>();
+      const parts: any[] = [];
+      for (const p of batchPages) {
+        parts.push({ text: `=== بداية صورة صفحة رقم ${p.pageNum} ===` });
+        parts.push({ inlineData: { mimeType: p.mimeType, data: p.base64Data } });
+      }
+      parts.push({
+        text: `اقرأ جميع صور الصفحات المرفقة من ملف "${fileName || 'مستند'}" واستخرج كل النص المكتوب في كل صفحة حرفياً بالكامل بالترتيب الطبيعي الصحيح للقراءة دون أي تلخيص أو حذف أو اختلاق.\nأعد كائن JSON يحتوي على مصفوفة pages بحيث يطابق pageNum رقم كل صفحة (${batchPages.map((p) => p.pageNum).join(', ')})، ويكون text هو النص الحرفي الكامل لتلك الصفحة فقط (أو نصاً فارغاً إذا كانت الصفحة بلا نص).`,
+      });
 
-        for (const modelName of candidateModels) {
-          for (let retry = 0; retry < 2; retry++) {
-            try {
-              const response = await ai.models.generateContent({
-                model: modelName,
-                contents: {
-                  parts: [
-                    { inlineData: { mimeType, data: base64Data } },
-                    {
-                      text: `اقرأ هذه الصورة (صفحة ${pageNum} من "${fileName || 'مستند'}") واستخرج النص المكتوب فيها حرفياً بالكامل بالترتيب الطبيعي الصحيح دون أي تلخيص أو حذف أو تعليق أو مقدمات. حافظ على العناوين والفقرات والجداول والأرقام والأكواد بدقة. إذا كانت الصفحة فارغة تماماً أعد نصاً فارغاً.`,
+      let triedAnyModel = false;
+
+      for (const modelName of candidateModels) {
+        const cooldownUntil = dailyQuotaCooldownUntil.get(modelName) || 0;
+        if (cooldownUntil > Date.now()) {
+          continue;
+        }
+        triedAnyModel = true;
+
+        for (let retry = 0; retry < 3; retry++) {
+          try {
+            const response = await ai.models.generateContent({
+              model: modelName,
+              contents: { parts },
+              config: {
+                systemInstruction:
+                  'أنت محرك OCR فائق الدقة. أعد النص الحرفي الموجود داخل كل صورة صفحة بحسب رقمها (pageNum) بدقة 100% داخل JSON دون إضافة أي مقدمات أو تعليقات.',
+                thinkingConfig: {
+                  thinkingLevel: modelName === 'gemini-4-hydrogen' ? ThinkingLevel.LOW : ThinkingLevel.MINIMAL,
+                },
+                responseMimeType: 'application/json',
+                responseSchema: {
+                  type: Type.OBJECT,
+                  properties: {
+                    pages: {
+                      type: Type.ARRAY,
+                      items: {
+                        type: Type.OBJECT,
+                        properties: {
+                          pageNum: { type: Type.INTEGER },
+                          text: { type: Type.STRING },
+                        },
+                        required: ['pageNum', 'text'],
+                      },
                     },
-                  ],
-                },
-                config: {
-                  systemInstruction:
-                    'أنت محرك OCR فائق الدقة. أعد النص الحرفي الموجود في الصورة فقط كما هو وبترتيبه الصحيح دون إضافة أي شرح.',
-                  thinkingConfig: {
-                    thinkingLevel: modelName === 'gemini-4-hydrogen' ? ThinkingLevel.LOW : ThinkingLevel.MINIMAL,
                   },
-                  maxOutputTokens: 8192,
-                  safetySettings: legalSafetySettings,
+                  required: ['pages'],
                 },
-              });
+                maxOutputTokens: modelName === 'gemini-4-hydrogen' ? 16384 : 8192,
+                safetySettings: legalSafetySettings,
+              },
+            });
 
-              if (response?.text !== undefined) {
-                const candidateText = normalizeAndFixArabicText(response.text.trim());
-                if (
-                  candidateText.length > 0 &&
-                  (isCorruptedArabicPdfText(candidateText) || isMojibakeText(candidateText)) &&
-                  modelName !== 'gemini-4-hydrogen'
-                ) {
-                  // Corrupted output from lite model — escalate to Hydrogen model
-                  break;
-                }
-                pageText = candidateText;
-                apiSucceeded = true;
-                usedModel = modelName;
-                break;
-              }
-            } catch (err: any) {
-              const msg = String(err?.message || err || '');
-              console.warn(`[parse-pages] Page ${pageNum} model ${modelName} attempt ${retry + 1} warning:`, msg);
-              const isTransient = /429|503|rate|quota|temporar|overloaded|timeout/i.test(msg);
-              if (isTransient && retry === 0) {
-                await new Promise((r) => setTimeout(r, 450 + Math.floor(Math.random() * 450)));
-                continue;
-              }
+            const rawText = (response?.text || '').trim();
+            if (!rawText) {
+              lastUpstreamError = `${modelName} returned empty text`;
               break;
             }
+
+            let parsedJson: any = null;
+            try {
+              parsedJson = JSON.parse(rawText);
+            } catch {
+              const jsonMatch = rawText.match(/\{[\s\S]*\}/);
+              if (jsonMatch) {
+                try {
+                  parsedJson = JSON.parse(jsonMatch[0]);
+                } catch {}
+              }
+            }
+
+            if (parsedJson && Array.isArray(parsedJson.pages)) {
+              let hasCorruption = false;
+              for (const item of parsedJson.pages) {
+                const pNum = Number(item?.pageNum);
+                if (!pNum) continue;
+                const cleanTxt = normalizeAndFixArabicText(String(item?.text || '').trim());
+                if (cleanTxt && (isCorruptedArabicPdfText(cleanTxt) || isMojibakeText(cleanTxt))) {
+                  hasCorruption = true;
+                  break;
+                }
+                if (cleanTxt) {
+                  results.set(pNum, cleanTxt);
+                }
+              }
+
+              if (hasCorruption && modelName !== 'gemini-4-hydrogen') {
+                results.clear();
+                break; // Escalate corrupted output to Hydrogen model
+              }
+
+              return { results, apiSucceeded: true, usedModel: modelName, quotaBlocked: false };
+            } else {
+              lastUpstreamError = `${modelName} non-JSON response: ${rawText.slice(0, 120)}`;
+            }
+          } catch (err: any) {
+            const msg = String(err?.message || err || '');
+            lastUpstreamError = `${modelName}: ${msg.slice(0, 300)}`;
+            const { isDailyQuota, waitMs } = extractRetryDelayMs(msg);
+            if (isDailyQuota) {
+              dailyQuotaCooldownUntil.set(modelName, Date.now() + 15 * 60 * 1000);
+              lastHttpStatus = 429;
+              console.warn(`[parse-pages] Model ${modelName} daily quota exhausted; switching fallback.`);
+              break;
+            }
+            const isRateOrTransient = /429|503|RESOURCE_EXHAUSTED|rate|quota|temporar|overloaded|timeout/i.test(msg);
+            if (/429|RESOURCE_EXHAUSTED/i.test(msg)) {
+              lastHttpStatus = 429;
+            }
+            console.warn(
+              `[parse-pages] Pages [${batchPages.map((p) => p.pageNum).join(',')}] model ${modelName} attempt ${retry + 1}:`,
+              msg.slice(0, 260)
+            );
+            if (isRateOrTransient && retry < 2) {
+              await new Promise((r) => setTimeout(r, waitMs));
+              continue;
+            }
+            break;
           }
-          if (apiSucceeded) break;
         }
+      }
 
-        return { pageNum, text: pageText, apiSucceeded, usedModel };
-      })
-    );
+      return {
+        results,
+        apiSucceeded: false,
+        usedModel: candidateModels[0],
+        quotaBlocked: !triedAnyModel || lastHttpStatus === 429,
+      };
+    };
 
-    const validResults = pageResults.filter(
-      (r): r is { pageNum: number; text: string; apiSucceeded: boolean; usedModel: string } => r !== null
-    );
-    const anyApiSucceeded = validResults.some((p) => p.apiSucceeded);
-    const nonEmptyPages = validResults
-      .filter((p) => p.text.trim().length > 0)
-      .map(({ pageNum, text }) => ({ pageNum, text }));
+    // Execute entire incoming batch inside 1 multi-image API request
+    const primaryRun = await runMultiPageVisionBatch(validInputPages);
+    const extractedMap = new Map<number, string>(primaryRun.results);
+    let anyApiSucceeded = primaryRun.apiSucceeded;
+    let finalModel = primaryRun.usedModel;
+
+    // Split cleanly into halves ONLY if failure was non-quota (e.g. output truncated on dense pages)
+    if (!anyApiSucceeded && !primaryRun.quotaBlocked && validInputPages.length > 2) {
+      const mid = Math.ceil(validInputPages.length / 2);
+      const [left, right] = await Promise.all([
+        runMultiPageVisionBatch(validInputPages.slice(0, mid)),
+        runMultiPageVisionBatch(validInputPages.slice(mid)),
+      ]);
+      for (const [k, v] of left.results.entries()) extractedMap.set(k, v);
+      for (const [k, v] of right.results.entries()) extractedMap.set(k, v);
+      anyApiSucceeded = left.apiSucceeded || right.apiSucceeded;
+      finalModel = left.apiSucceeded ? left.usedModel : right.usedModel;
+    }
 
     if (!anyApiSucceeded) {
-      return res.status(422).json({ error: 'تعذر استخراج النصوص من صور الصفحات المرسلة.' });
+      const statusCode = lastHttpStatus === 429 ? 429 : 422;
+      return res.status(statusCode).json({
+        error:
+          statusCode === 429
+            ? 'تم استهلاك الحد المؤقت لطلبات القراءة الذكية، يرجى الانتظار بضع ثوانٍ.'
+            : 'تعذر استخراج النصوص من صور الصفحات المرسلة.',
+        details: lastUpstreamError || undefined,
+      });
     }
+
+    const nonEmptyPages = Array.from(extractedMap.entries())
+      .sort((a, b) => a[0] - b[0])
+      .filter(([, text]) => text.trim().length > 0)
+      .map(([pageNum, text]) => ({ pageNum, text }));
 
     return res.json({
       pages: nonEmptyPages,
       text: nonEmptyPages.map((p) => p.text).join('\n\n'),
-      model: validResults.find((p) => p.apiSucceeded)?.usedModel || 'gemini-3.1-flash-lite',
+      model: finalModel,
     });
   } catch (err: any) {
     console.error('[parse-pages] Error:', err);
@@ -5171,7 +5292,11 @@ app.get('/api/laws', (req, res) => {
 
   if (page && limit) {
     const startIndex = (page - 1) * limit;
-    const paginated = filtered.slice(startIndex, startIndex + limit).map((l) => ({ ...l, content: '' }));
+    const paginated = filtered.slice(startIndex, startIndex + limit).map((l) => ({
+      ...l,
+      totalChars: (l as any).totalChars || (l.content ? l.content.length : 0),
+      content: '',
+    }));
     return res.json({
       laws: paginated,
       total,
@@ -5183,17 +5308,34 @@ app.get('/api/laws', (req, res) => {
     });
   }
 
-  // Omit content to prevent hitting Vercel 4.5MB payload limit
-  const lightweightLaws = filtered.map((l) => ({ ...l, content: '' }));
+  // Omit full content in list endpoint to avoid payload limits, preserving totalChars count
+  const lightweightLaws = filtered.map((l) => ({
+    ...l,
+    totalChars: (l as any).totalChars || (l.content ? l.content.length : 0),
+    content: '',
+  }));
   res.json({ laws: lightweightLaws, total, deletedLawIds: db.deletedLawIds || [] });
 });
 
-app.get('/api/laws/:id', (req, res) => {
+app.get('/api/laws/:id', async (req, res) => {
   const { id } = req.params;
   if (db.deletedLawIds?.includes(id)) {
     return res.status(404).json({ error: 'تم حذف هذا القانون نهائياً' });
   }
-  const law = db.laws.find((l) => (l.id === id || l.title === id) && !db.deletedLawIds?.includes(l.id));
+  let law = db.laws.find((l) => (l.id === id || l.title === id) && !db.deletedLawIds?.includes(l.id));
+  if (!law || !law.content) {
+    try {
+      const cloudLaws = await fetchLawsFromFirestore();
+      const cloudMatch = cloudLaws?.find((l) => l.id === id || l.title === id);
+      if (cloudMatch && cloudMatch.content) {
+        if (law) {
+          law.content = cloudMatch.content;
+        } else {
+          law = cloudMatch;
+        }
+      }
+    } catch {}
+  }
   if (law) {
     res.json({ law });
   } else {

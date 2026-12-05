@@ -690,8 +690,8 @@ export async function extractTextFromPDF(
       }
     }
 
-    const CHUNK_SIZE = 4;
-    const CONCURRENCY = 3;
+    const CHUNK_SIZE = 6;
+    const CONCURRENCY = 2;
     const batches: number[][] = [];
     for (let i = 0; i < pagesToExtract.length; i += CHUNK_SIZE) {
       batches.push(pagesToExtract.slice(i, i + CHUNK_SIZE));
@@ -701,7 +701,7 @@ export async function extractTextFromPDF(
     let renderChain: Promise<any> = Promise.resolve();
     const renderBatchSerialized = (batchNums: number[]) => {
       const next = renderChain.then(() =>
-        renderPdfPagesToImages(file, batchNums, 1.3, sharedPdfDoc)
+        renderPdfPagesToImages(file, batchNums, 1.25, sharedPdfDoc)
       );
       renderChain = next.catch(() => undefined);
       return next;
@@ -719,10 +719,10 @@ export async function extractTextFromPDF(
       for (let attempt = 0; attempt < 2 && !batchDone; attempt++) {
         try {
           if (attempt > 0) {
-            await new Promise((r) => setTimeout(r, 400 + Math.floor(Math.random() * 400)));
+            await new Promise((r) => setTimeout(r, 3000));
           }
           const controller = new AbortController();
-          const timeoutTimer = setTimeout(() => controller.abort(), 90000);
+          const timeoutTimer = setTimeout(() => controller.abort(), 120000);
 
           const res = await fetch('/api/admin/parse-pages', {
             method: 'POST',
@@ -751,6 +751,9 @@ export async function extractTextFromPDF(
               // Empty pages legitimately succeeded
               batchDone = true;
             }
+          } else if (res.status === 429 && attempt === 0) {
+            // Respect RPM cooldown before retry
+            await new Promise((r) => setTimeout(r, 8000));
           }
         } catch (batchErr) {
           console.warn(`[PDFParser] /api/admin/parse-pages attempt ${attempt + 1} warning:`, batchErr);

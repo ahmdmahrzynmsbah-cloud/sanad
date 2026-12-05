@@ -460,17 +460,69 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ currentAdmin, onLawsUp
   const [lawSearch, setLawSearch] = useState('');
   const [lawCategoryFilter, setLawCategoryFilter] = useState<string>('الكل');
   const [expandedLawIds, setExpandedLawIds] = useState<Record<string, boolean>>({});
+  const [loadingLawContentIds, setLoadingLawContentIds] = useState<Record<string, boolean>>({});
   const [expandedLawEvalIds, setExpandedLawEvalIds] = useState<Record<string, boolean>>({});
   const [referenceEvaluations, setReferenceEvaluations] = useState<ReferenceEvaluation[]>([]);
   const [referenceStatsMap, setReferenceStatsMap] = useState<Record<string, ReferenceStats>>({});
   const [viewingLawModal, setViewingLawModal] = useState<Law | null>(null);
   const [copiedLawId, setCopiedLawId] = useState<string | null>(null);
 
+  const ensureLawContentLoaded = async (lawId: string): Promise<string> => {
+    const existing = laws.find((l) => l.id === lawId);
+    if (existing?.content && existing.content.trim().length > 0) {
+      return existing.content;
+    }
+
+    setLoadingLawContentIds((prev) => ({ ...prev, [lawId]: true }));
+    let resolvedContent = '';
+
+    try {
+      const res = await fetch(`/api/laws/${encodeURIComponent(lawId)}?t=${Date.now()}`);
+      if (res.ok) {
+        const data = await res.json();
+        if (data?.law?.content && String(data.law.content).trim().length > 0) {
+          resolvedContent = String(data.law.content);
+        }
+      }
+    } catch (err) {
+      console.warn('Failed to fetch full law content from API:', err);
+    }
+
+    if (!resolvedContent) {
+      try {
+        const found = await directFetchLawByIdFromFirestore(lawId);
+        if (found?.content && found.content.trim().length > 0) {
+          resolvedContent = found.content;
+        }
+      } catch (fsErr) {
+        console.warn('Failed to fetch full law content from Firestore:', fsErr);
+      }
+    }
+
+    if (resolvedContent) {
+      setLaws((prev) =>
+        prev.map((item) =>
+          item.id === lawId ? { ...item, content: resolvedContent } : item
+        )
+      );
+      setViewingLawModal((prev) =>
+        prev && prev.id === lawId ? { ...prev, content: resolvedContent } : prev
+      );
+    }
+
+    setLoadingLawContentIds((prev) => ({ ...prev, [lawId]: false }));
+    return resolvedContent;
+  };
+
   const toggleLawContent = (lawId: string) => {
+    const willExpand = !expandedLawIds[lawId];
     setExpandedLawIds((prev) => ({
       ...prev,
       [lawId]: !prev[lawId],
     }));
+    if (willExpand) {
+      ensureLawContentLoaded(lawId);
+    }
   };
 
   const toggleLawEvals = (lawId: string) => {
@@ -788,7 +840,19 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ currentAdmin, onLawsUp
           } catch {}
         }
         const activeLaws = filterDeleted(result.data.laws);
-        setLaws(activeLaws);
+        setLaws((prev) => {
+          const prevContentMap = new Map<string, string>();
+          prev.forEach((p) => {
+            if (p.content && p.content.trim()) {
+              prevContentMap.set(p.id, p.content);
+            }
+          });
+          return activeLaws.map((item) =>
+            item.content && item.content.trim()
+              ? item
+              : { ...item, content: prevContentMap.get(item.id) || '' }
+          );
+        });
         try {
           localStorage.setItem('sanad_cached_laws', JSON.stringify(activeLaws));
         } catch {}
@@ -3205,6 +3269,11 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ currentAdmin, onLawsUp
       filteredLaws.forEach((l) => {
         updated[l.id] = true;
       });
+      paginatedLaws.forEach((l) => {
+        if (!l.content || !l.content.trim()) {
+          ensureLawContentLoaded(l.id);
+        }
+      });
     }
     setExpandedLawIds(updated);
   };
@@ -5264,7 +5333,12 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ currentAdmin, onLawsUp
                             <div className="flex items-center gap-2">
                               <button
                                 type="button"
-                                onClick={() => setViewingLawModal(law)}
+                                onClick={() => {
+                                  setViewingLawModal(law);
+                                  if (!law.content || !law.content.trim()) {
+                                    ensureLawContentLoaded(law.id);
+                                  }
+                                }}
                                 className="text-[11px] font-semibold text-emerald-800 hover:text-emerald-950 bg-emerald-50 px-2.5 py-1 rounded-md border border-emerald-200 hover:bg-emerald-100 flex items-center gap-1 transition-colors cursor-pointer"
                               >
                                 <Eye className="w-3 h-3" />
@@ -5272,10 +5346,16 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ currentAdmin, onLawsUp
                               </button>
                               <button
                                 type="button"
-                                onClick={() => {
-                                  navigator.clipboard.writeText(law.content);
-                                  setCopiedLawId(law.id);
-                                  setTimeout(() => setCopiedLawId(null), 2000);
+                                onClick={async () => {
+                                  const textToCopy =
+                                    law.content && law.content.trim()
+                                      ? law.content
+                                      : await ensureLawContentLoaded(law.id);
+                                  if (textToCopy) {
+                                    navigator.clipboard.writeText(textToCopy);
+                                    setCopiedLawId(law.id);
+                                    setTimeout(() => setCopiedLawId(null), 2000);
+                                  }
                                 }}
                                 className="text-[11px] font-semibold text-gray-600 hover:text-gray-900 bg-gray-100 px-2.5 py-1 rounded-md hover:bg-gray-200 flex items-center gap-1 transition-colors cursor-pointer"
                               >
@@ -5294,7 +5374,16 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ currentAdmin, onLawsUp
                           </div>
 
                           <div className="bg-slate-50 border border-slate-200/80 rounded-xl p-4 text-sm text-slate-800 whitespace-pre-wrap leading-relaxed max-h-80 overflow-y-auto font-sans shadow-inner">
-                            {law.content}
+                            {loadingLawContentIds[law.id] && !law.content ? (
+                              <div className="flex items-center justify-center gap-2 py-6 text-emerald-700 font-semibold text-xs">
+                                <Loader2 className="w-4 h-4 animate-spin" />
+                                <span>جاري تحميل نصوص ومواد القانون الكاملة...</span>
+                              </div>
+                            ) : law.content ? (
+                              law.content
+                            ) : (
+                              <span className="text-slate-400 text-xs">لم يتم العثور على نص مسجل لهذا القانون.</span>
+                            )}
                           </div>
                         </div>
                       )}
@@ -5521,10 +5610,16 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ currentAdmin, onLawsUp
               </div>
               <button
                 type="button"
-                onClick={() => {
-                  navigator.clipboard.writeText(viewingLawModal.content);
-                  setCopiedLawId(viewingLawModal.id);
-                  setTimeout(() => setCopiedLawId(null), 2000);
+                onClick={async () => {
+                  const textToCopy =
+                    viewingLawModal.content && viewingLawModal.content.trim()
+                      ? viewingLawModal.content
+                      : await ensureLawContentLoaded(viewingLawModal.id);
+                  if (textToCopy) {
+                    navigator.clipboard.writeText(textToCopy);
+                    setCopiedLawId(viewingLawModal.id);
+                    setTimeout(() => setCopiedLawId(null), 2000);
+                  }
                 }}
                 className="px-3 py-1 text-xs font-semibold text-gray-700 bg-white border border-gray-300 rounded-lg hover:bg-gray-100 flex items-center gap-1.5 transition-colors cursor-pointer"
               >
@@ -5542,7 +5637,14 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ currentAdmin, onLawsUp
             </div>
 
             <div className="p-6 overflow-y-auto flex-1 font-sans text-sm text-slate-800 leading-relaxed whitespace-pre-wrap selection:bg-emerald-100">
-              {viewingLawModal.content}
+              {loadingLawContentIds[viewingLawModal.id] && !viewingLawModal.content ? (
+                <div className="flex items-center justify-center gap-2 py-12 text-emerald-700 font-semibold text-sm">
+                  <Loader2 className="w-5 h-5 animate-spin" />
+                  <span>جاري تحميل نصوص ومواد القانون الكاملة...</span>
+                </div>
+              ) : (
+                viewingLawModal.content
+              )}
             </div>
 
             <div className="px-5 py-3 bg-gray-100 border-t border-gray-200 flex items-center justify-end shrink-0">
