@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { Shield, Lock, ArrowRight, AlertCircle, Eye, EyeOff, ShieldCheck, Scale } from 'lucide-react';
-import { directVerifyAdminLogin } from '../services/clientFirestore';
+import { directVerifyAdminCredentials } from '../services/clientFirestore';
 
 interface AdminLoginProps {
   onAdminLoginSuccess: (admin: { username: string; role: string }) => void;
@@ -44,7 +44,7 @@ export const AdminLogin: React.FC<AdminLoginProps> = ({
 
       if (res.ok) {
         const data = await res.json();
-        onAdminLoginSuccess(data.admin || { username: 'admin', role: 'admin' });
+        onAdminLoginSuccess(data.admin || { username: loginUser.trim(), role: 'admin' });
         return;
       }
 
@@ -54,12 +54,10 @@ export const AdminLogin: React.FC<AdminLoginProps> = ({
       }
 
       // Resilience for Vercel / serverless / 500 error
-      if (loginUser.trim().toLowerCase() === 'admin') {
-        const directOk = await directVerifyAdminLogin(loginPass);
-        if (directOk) {
-          onAdminLoginSuccess({ username: 'admin', role: 'admin' });
-          return;
-        }
+      const directRes = await directVerifyAdminCredentials(loginUser.trim(), loginPass);
+      if (directRes.ok) {
+        onAdminLoginSuccess({ username: directRes.username || loginUser.trim(), role: 'admin' });
+        return;
       }
 
       const data = await res.json().catch(() => ({}));
@@ -68,12 +66,10 @@ export const AdminLogin: React.FC<AdminLoginProps> = ({
     } catch (err: any) {
       clearTimeout(timeoutId);
       // Resilience for Vercel / serverless / network hiccups
-      if (loginUser.trim().toLowerCase() === 'admin') {
-        const directOk = await directVerifyAdminLogin(loginPass);
-        if (directOk) {
-          onAdminLoginSuccess({ username: 'admin', role: 'admin' });
-          return;
-        }
+      const directRes = await directVerifyAdminCredentials(loginUser.trim(), loginPass);
+      if (directRes.ok) {
+        onAdminLoginSuccess({ username: directRes.username || loginUser.trim(), role: 'admin' });
+        return;
       }
       if (err.name === 'AbortError') {
         setError('استغرق الاتصال وقتاً طويلاً. يرجى النقر مرة أخرى لإعادة المحاولة.');
@@ -170,7 +166,7 @@ export const AdminLogin: React.FC<AdminLoginProps> = ({
                     type="text"
                     value={username}
                     onChange={(e) => setUsername(e.target.value)}
-                    placeholder="أدخل اسم المستخدم (مثل: admin)"
+                    placeholder="أدخل اسم مستخدم المسؤول"
                     autoComplete="username"
                     className="w-full px-3.5 py-3 bg-white border border-slate-200 rounded-xl text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-600 transition-all text-right"
                     required

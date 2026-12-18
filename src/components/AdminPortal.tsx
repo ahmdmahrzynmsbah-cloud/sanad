@@ -128,6 +128,7 @@ export interface QueuedLawItem {
 
 interface AdminPortalProps {
   currentAdmin?: { username: string; role: string; fullName?: string };
+  onAdminUpdated?: (admin: { username: string; role: string }) => void;
   onLawsUpdated?: () => void;
   onBrandingUpdated?: (branding: SystemBranding) => void;
   onAboutUpdated?: (about: PlatformAboutData) => void;
@@ -162,7 +163,7 @@ if (typeof window !== 'undefined') {
   } catch {}
 }
 
-export const AdminPortal: React.FC<AdminPortalProps> = ({ currentAdmin, onLawsUpdated, onBrandingUpdated, onAboutUpdated, onContactUpdated }) => {
+export const AdminPortal: React.FC<AdminPortalProps> = ({ currentAdmin, onAdminUpdated, onLawsUpdated, onBrandingUpdated, onAboutUpdated, onContactUpdated }) => {
   const isSupervisor = currentAdmin?.role === 'supervisor';
 
   const [videos, setVideos] = useState<Video[]>([]);
@@ -294,7 +295,8 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ currentAdmin, onLawsUp
   const [resettingBranding, setResettingBranding] = useState(false);
   const logoFileInputRef = useRef<HTMLInputElement>(null);
 
-  // Admin Password Change state
+  // Admin Username & Password Change state
+  const [newAdminUsername, setNewAdminUsername] = useState(currentAdmin?.username || 'admin');
   const [currentAdminPassword, setCurrentAdminPassword] = useState('');
   const [newAdminPassword, setNewAdminPassword] = useState('');
   const [confirmAdminPassword, setConfirmAdminPassword] = useState('');
@@ -303,6 +305,12 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ currentAdmin, onLawsUp
   const [showConfirmAdminPassword, setShowConfirmAdminPassword] = useState(false);
   const [changingAdminPassword, setChangingAdminPassword] = useState(false);
   const [adminPasswordFeedback, setAdminPasswordFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
+
+  useEffect(() => {
+    if (currentAdmin?.username) {
+      setNewAdminUsername(currentAdmin.username);
+    }
+  }, [currentAdmin?.username]);
 
   // Founder Info & Site Overview state
   const [founderNameInput, setFounderNameInput] = useState('أ. صلاح الدين عابد');
@@ -1645,18 +1653,39 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ currentAdmin, onLawsUp
     const cur = currentAdminPassword.trim();
     const next = newAdminPassword.trim();
     const conf = confirmAdminPassword.trim();
+    const currentUsername = (currentAdmin?.username || 'admin').trim();
+    const targetUsername = newAdminUsername.trim();
 
     if (!cur) {
-      setAdminPasswordFeedback({ type: 'error', message: 'يرجى إدخال كلمة المرور الحالية للمسؤول.' });
+      setAdminPasswordFeedback({ type: 'error', message: 'يرجى إدخال كلمة المرور الحالية للمسؤول لتأكيد التحديث.' });
       return;
     }
-    if (!next || next.length < 6) {
-      setAdminPasswordFeedback({ type: 'error', message: 'يجب ألا تقل كلمة المرور الجديدة عن 6 أحرف أو أرقام.' });
+    if (!targetUsername || targetUsername.length < 3 || targetUsername.length > 50) {
+      setAdminPasswordFeedback({ type: 'error', message: 'يجب أن يتراوح طول اسم مستخدم المسؤول بين 3 و 50 حرفاً.' });
       return;
     }
-    if (next !== conf) {
-      setAdminPasswordFeedback({ type: 'error', message: 'كلمة المرور الجديدة وتأكيدها غير متطابقين.' });
+    if (/\s/.test(targetUsername)) {
+      setAdminPasswordFeedback({ type: 'error', message: 'اسم مستخدم المسؤول يجب ألا يحتوي على مسافات.' });
       return;
+    }
+
+    const usernameChanged = targetUsername !== currentUsername;
+    const passwordProvided = next.length > 0 || conf.length > 0;
+
+    if (!usernameChanged && !passwordProvided) {
+      setAdminPasswordFeedback({ type: 'error', message: 'يرجى تعديل اسم المستخدم أو إدخال كلمة مرور جديدة لتحديثها.' });
+      return;
+    }
+
+    if (passwordProvided) {
+      if (next.length < 6) {
+        setAdminPasswordFeedback({ type: 'error', message: 'يجب ألا تقل كلمة المرور الجديدة عن 6 أحرف أو أرقام.' });
+        return;
+      }
+      if (next !== conf) {
+        setAdminPasswordFeedback({ type: 'error', message: 'كلمة المرور الجديدة وتأكيدها غير متطابقين.' });
+        return;
+      }
     }
 
     setChangingAdminPassword(true);
@@ -1671,6 +1700,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ currentAdmin, onLawsUp
           },
           body: JSON.stringify({
             currentPassword: cur,
+            newUsername: targetUsername,
             newPassword: next,
             confirmPassword: conf,
           }),
@@ -1679,12 +1709,15 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ currentAdmin, onLawsUp
 
         if (res.ok && parsed.ok && parsed.data?.success) {
           handledByServer = true;
+          const savedUsername = parsed.data?.admin?.username || targetUsername;
+          setNewAdminUsername(savedUsername);
           setCurrentAdminPassword('');
           setNewAdminPassword('');
           setConfirmAdminPassword('');
+          onAdminUpdated?.({ username: savedUsername, role: currentAdmin?.role || 'admin' });
           setAdminPasswordFeedback({
             type: 'success',
-            message: parsed.data.message || 'تم تغيير كلمة مرور مسؤول النظام وحفظها بنجاح.',
+            message: parsed.data.message || 'تم تحديث بيانات دخول مسؤول النظام وحفظها بنجاح.',
           });
           notifySync('system_settings');
           return;
@@ -1699,31 +1732,34 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ currentAdmin, onLawsUp
           return;
         }
       } catch (serverErr) {
-        console.warn('[Admin Password] Server endpoint unreachable, falling back to Firestore:', serverErr);
+        console.warn('[Admin Credentials] Server endpoint unreachable, falling back to Firestore:', serverErr);
       }
 
       if (!handledByServer) {
-        const directRes = await directChangeAdminPasswordInFirestore(cur, next);
+        const directRes = await directChangeAdminPasswordInFirestore(cur, next, targetUsername);
         if (directRes.ok) {
+          const savedUsername = directRes.username || targetUsername;
+          setNewAdminUsername(savedUsername);
           setCurrentAdminPassword('');
           setNewAdminPassword('');
           setConfirmAdminPassword('');
+          onAdminUpdated?.({ username: savedUsername, role: currentAdmin?.role || 'admin' });
           setAdminPasswordFeedback({
             type: 'success',
-            message: directRes.message || 'تم تغيير كلمة مرور مسؤول النظام وحفظها سحابياً بنجاح.',
+            message: directRes.message || 'تم تحديث بيانات دخول مسؤول النظام وحفظها سحابياً بنجاح.',
           });
           notifySync('system_settings');
         } else {
           setAdminPasswordFeedback({
             type: 'error',
-            message: directRes.error || 'تعذر تحديث كلمة المرور، يرجى التأكد من كلمة المرور الحالية.',
+            message: directRes.error || 'تعذر تحديث بيانات المسؤول، يرجى التأكد من كلمة المرور الحالية.',
           });
         }
       }
     } catch (err: any) {
       setAdminPasswordFeedback({
         type: 'error',
-        message: err?.message || 'حدث خطأ غير متوقع أثناء تحديث كلمة المرور.',
+        message: err?.message || 'حدث خطأ غير متوقع أثناء تحديث بيانات المسؤول.',
       });
     } finally {
       setChangingAdminPassword(false);
@@ -5781,9 +5817,9 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ currentAdmin, onLawsUp
                         <Lock className="w-4 h-4" />
                       </div>
                       <div>
-                        <h4 className="text-sm font-bold text-gray-900">تغيير كلمة مرور مسؤول النظام (Admin)</h4>
+                        <h4 className="text-sm font-bold text-gray-900">تحديث بيانات دخول مسؤول النظام (Admin)</h4>
                         <p className="text-[11px] text-gray-500">
-                          تحديث كلمة المرور لحساب المسؤول العام <span className="font-mono font-bold text-emerald-800">admin</span> وحفظها مشفرة سحابياً
+                          حساب المسؤول الحالي: <span dir="ltr" className="font-mono font-bold text-emerald-800">{currentAdmin?.username || 'admin'}</span> — يمكنك تغيير اسم المستخدم أو كلمة المرور أو كليهما وحفظهما مشفراً سحابياً
                         </p>
                       </div>
                     </div>
@@ -5820,7 +5856,30 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ currentAdmin, onLawsUp
                     </div>
                   )}
 
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                    {/* Admin Username */}
+                    <div>
+                      <label className="block text-xs font-bold text-gray-800 mb-1.5">
+                        اسم مستخدم المسؤول <span className="text-red-500">*</span>
+                      </label>
+                      <div className="relative">
+                        <UserIcon className="w-3.5 h-3.5 text-gray-400 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                        <input
+                          id="input-admin-username"
+                          type="text"
+                          value={newAdminUsername}
+                          onChange={(e) => setNewAdminUsername(e.target.value)}
+                          placeholder="أدخل اسم مستخدم المسؤول"
+                          autoComplete="username"
+                          minLength={3}
+                          maxLength={50}
+                          dir="ltr"
+                          className="w-full pr-9 pl-3.5 py-2.5 bg-gray-50 border border-gray-300 rounded-xl text-xs font-semibold text-right focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#12281e] transition-all"
+                          required
+                        />
+                      </div>
+                    </div>
+
                     {/* Current Password */}
                     <div>
                       <label className="block text-xs font-bold text-gray-800 mb-1.5">
@@ -5832,7 +5891,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ currentAdmin, onLawsUp
                           type={showCurrentAdminPassword ? 'text' : 'password'}
                           value={currentAdminPassword}
                           onChange={(e) => setCurrentAdminPassword(e.target.value)}
-                          placeholder="أدخل كلمة المرور الحالية"
+                          placeholder="أدخل كلمة المرور الحالية لتأكيد التعديل"
                           autoComplete="current-password"
                           className="w-full pl-9 pr-3.5 py-2.5 bg-gray-50 border border-gray-300 rounded-xl text-xs font-semibold focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#12281e] transition-all"
                           required
@@ -5851,7 +5910,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ currentAdmin, onLawsUp
                     {/* New Password */}
                     <div>
                       <label className="block text-xs font-bold text-gray-800 mb-1.5">
-                        كلمة المرور الجديدة <span className="text-red-500">*</span>
+                        كلمة المرور الجديدة <span className="text-[11px] font-normal text-gray-500">(اختياري عند تغيير الاسم فقط)</span>
                       </label>
                       <div className="relative">
                         <input
@@ -5863,7 +5922,6 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ currentAdmin, onLawsUp
                           autoComplete="new-password"
                           minLength={6}
                           className="w-full pl-9 pr-3.5 py-2.5 bg-gray-50 border border-gray-300 rounded-xl text-xs font-semibold focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#12281e] transition-all"
-                          required
                         />
                         <button
                           type="button"
@@ -5879,7 +5937,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ currentAdmin, onLawsUp
                     {/* Confirm New Password */}
                     <div>
                       <label className="block text-xs font-bold text-gray-800 mb-1.5">
-                        تأكيد كلمة المرور الجديدة <span className="text-red-500">*</span>
+                        تأكيد كلمة المرور الجديدة
                       </label>
                       <div className="relative">
                         <input
@@ -5891,7 +5949,6 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ currentAdmin, onLawsUp
                           autoComplete="new-password"
                           minLength={6}
                           className="w-full pl-9 pr-3.5 py-2.5 bg-gray-50 border border-gray-300 rounded-xl text-xs font-semibold focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#12281e] transition-all"
-                          required
                         />
                         <button
                           type="button"
@@ -5907,7 +5964,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ currentAdmin, onLawsUp
 
                   <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-1">
                     <p className="text-[11px] text-gray-500">
-                      بعد التحديث سيتم اعتماد كلمة المرور الجديدة فوراً في بوابة تسجيل الدخول وإلغاء كلمة المرور السابقة.
+                      بعد التحديث سيتم اعتماد اسم المستخدم وكلمة المرور الجديدين فوراً في بوابة تسجيل الدخول وإلغاء البيانات السابقة.
                     </p>
                     <button
                       type="submit"
@@ -5923,7 +5980,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ currentAdmin, onLawsUp
                       ) : (
                         <>
                           <ShieldCheck className="w-4 h-4 text-amber-400" />
-                          <span>تحديث كلمة مرور المسؤول</span>
+                          <span>تحديث بيانات دخول المسؤول</span>
                         </>
                       )}
                     </button>

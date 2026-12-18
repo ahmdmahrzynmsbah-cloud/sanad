@@ -123,6 +123,7 @@ async function deleteDoc(docRef: DocumentReference<any, any>) {
 export interface StoredUser {
   id: string;
   username: string;
+  email?: string;
   fullName?: string;
   phone?: string;
   recoveryCode?: string;
@@ -301,6 +302,7 @@ export async function saveUserToFirestore(user: StoredUser): Promise<boolean> {
     await setDoc(userRef, {
       id: user.id,
       username: user.username,
+      email: user.email || '',
       fullName: user.fullName || '',
       phone: user.phone || '',
       recoveryCode: user.recoveryCode || '',
@@ -450,6 +452,67 @@ export async function updateUserInFirestore(
     return true;
   } catch (err) {
     handleFirestoreError(`updateUserInFirestore ${userId}`, err);
+    return false;
+  }
+}
+
+export interface StoredPasswordResetChallenge {
+  id: string;
+  email: string;
+  userId: string;
+  salt: string;
+  otpHash: string;
+  expiresAt: number;
+  sentAt: number;
+  attempts: number;
+  verified: boolean;
+  resetTokenHash: string;
+  resetTokenExpiresAt: number;
+}
+
+function passwordResetDocId(email: string): string {
+  return encodeURIComponent(String(email || '').trim().toLowerCase());
+}
+
+export async function savePasswordResetToFirestore(challenge: StoredPasswordResetChallenge): Promise<boolean> {
+  if (isQuotaExceeded()) return false;
+  const db = initFirestore();
+  if (!db) return false;
+  try {
+    const ref = doc(db, 'password_resets', passwordResetDocId(challenge.email));
+    await setDoc(ref, challenge);
+    return true;
+  } catch (err) {
+    handleFirestoreError('savePasswordResetToFirestore', err);
+    return false;
+  }
+}
+
+export async function fetchPasswordResetFromFirestore(email: string): Promise<StoredPasswordResetChallenge | null> {
+  if (isQuotaExceeded()) return null;
+  const db = initFirestore();
+  if (!db) return null;
+  try {
+    const ref = doc(db, 'password_resets', passwordResetDocId(email));
+    const snap = await getDoc(ref);
+    if (!snap.exists()) return null;
+    return snap.data() as StoredPasswordResetChallenge;
+  } catch (err) {
+    handleFirestoreError('fetchPasswordResetFromFirestore', err);
+    return null;
+  }
+}
+
+export async function deletePasswordResetFromFirestore(email: string): Promise<boolean> {
+  if (isQuotaExceeded()) return false;
+  const db = initFirestore();
+  if (!db) return false;
+  try {
+    const ref = doc(db, 'password_resets', passwordResetDocId(email));
+    await deleteDoc(ref);
+    return true;
+  } catch (err) {
+    handleFirestoreError('deletePasswordResetFromFirestore', err);
     return false;
   }
 }

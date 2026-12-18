@@ -39,7 +39,7 @@ export function normalizeAuthIdentifier(input: string): {
 }
 
 export function isMatchingUser(
-  user: { username?: string; phone?: string; id?: string } | null | undefined,
+  user: { username?: string; email?: string; phone?: string; id?: string } | null | undefined,
   identifier: string
 ): boolean {
   if (!user || !identifier) return false;
@@ -49,14 +49,19 @@ export function isMatchingUser(
     .replace(/[\u200B-\u200D\uFEFF\u200E\u200F\u202A-\u202E\u00A0]/g, '')
     .trim();
   const uCleanUsername = uRawUsername.replace(/^@+/, '').trim().toLowerCase();
+  const uCleanEmail = String(user.email || '')
+    .replace(/[\u200B-\u200D\uFEFF\u200E\u200F\u202A-\u202E\u00A0]/g, '')
+    .trim()
+    .toLowerCase();
 
   const uPrefix = uCleanUsername.split('@')[0];
   const inputPrefix = cleanUsername.split('@')[0];
 
-  // 1. Direct or sanitized username match
+  // 1. Direct or sanitized username / email match
   if (
     cleanUsername &&
     (uCleanUsername === cleanUsername ||
+      (uCleanEmail && uCleanEmail === cleanUsername) ||
       uCleanUsername === cleanUsername + '@sanadtax.com' ||
       (cleanUsername.includes('@sanadtax.com') && uCleanUsername === inputPrefix) ||
       (uCleanUsername.endsWith('@sanadtax.com') && uPrefix === inputPrefix) ||

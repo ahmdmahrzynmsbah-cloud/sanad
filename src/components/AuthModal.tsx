@@ -22,7 +22,9 @@ import {
   FileCheck2,
   ArrowRight,
   Sparkles,
-  Server
+  Server,
+  Mail,
+  Send
 } from 'lucide-react';
 import { User, SystemBranding } from '../types';
 import { safeFetchJson } from '../utils/safeApi';
@@ -30,7 +32,6 @@ import { normalizeAuthIdentifier } from '../utils/authUtils';
 import {
   directLoginUser,
   directRegisterUser,
-  directResetPassword,
 } from '../services/clientFirestore';
 
 interface AuthModalProps {
@@ -66,13 +67,17 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   const [fullName, setFullName] = useState('');
   const [phone, setPhone] = useState('');
   const [regPrefix, setRegPrefix] = useState('');
-  const [recoveryCode, setRecoveryCode] = useState('');
 
-  // Forgot password specific fields
-  const [resetIdentifier, setResetIdentifier] = useState('');
-  const [resetRecoveryCode, setResetRecoveryCode] = useState('');
+  // Forgot password specific fields (3-step email OTP flow)
+  const [forgotStep, setForgotStep] = useState<'email' | 'code' | 'new-password'>('email');
+  const [resetEmail, setResetEmail] = useState('');
+  const [resetOtpCode, setResetOtpCode] = useState('');
+  const [resetToken, setResetToken] = useState('');
+  const [resendCooldown, setResendCooldown] = useState(0);
   const [resetNewPassword, setResetNewPassword] = useState('');
   const [resetConfirmPassword, setResetConfirmPassword] = useState('');
+  const [showResetNewPass, setShowResetNewPass] = useState(false);
+  const [showResetConfirmPass, setShowResetConfirmPass] = useState(false);
 
   // UI status states
   const [error, setError] = useState<string | null>(null);
@@ -80,6 +85,14 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   const [pendingStatusUser, setPendingStatusUser] = useState<{ username: string } | null>(null);
   const [rejectedUser, setRejectedUser] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
+
+  React.useEffect(() => {
+    if (resendCooldown <= 0) return;
+    const timer = setInterval(() => {
+      setResendCooldown((prev) => (prev > 1 ? prev - 1 : 0));
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [resendCooldown]);
 
   const setCleanError = (rawMsg: string | null) => {
     if (!rawMsg) {
@@ -106,6 +119,18 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     setSuccessMessage(null);
     setPendingStatusUser(null);
     setRejectedUser(null);
+  };
+
+  const resetForgotFlow = (prefillEmail = '') => {
+    setForgotStep('email');
+    setResetEmail(prefillEmail);
+    setResetOtpCode('');
+    setResetToken('');
+    setResetNewPassword('');
+    setResetConfirmPassword('');
+    setShowResetNewPass(false);
+    setShowResetConfirmPass(false);
+    setResendCooldown(0);
   };
 
   const handleLogin = async (e: React.FormEvent) => {
@@ -243,7 +268,6 @@ export const AuthModal: React.FC<AuthModalProps> = ({
 
     const cleanPhone = phone.replace(/[\u200B-\u200D\uFEFF\u200E\u200F\u202A-\u202E\u00A0]/g, '').trim();
     const cleanFullName = fullName.replace(/[\u200B-\u200D\uFEFF\u200E\u200F\u202A-\u202E\u00A0]/g, '').trim();
-    const cleanRecovery = recoveryCode.trim();
 
     if (!cleanFullName) {
       setCleanError('يرجى إدخال الاسم الكامل الثلاثي أو الرباعي.');
@@ -265,11 +289,6 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       return;
     }
 
-    if (!cleanRecovery) {
-      setCleanError('يرجى كتابة رمز سري لتعيين واستعادة كلمة المرور في حال نسيانها.');
-      return;
-    }
-
     setLoading(true);
     try {
       let isFallbackNeeded = false;
@@ -284,8 +303,8 @@ export const AuthModal: React.FC<AuthModalProps> = ({
             fullName: cleanFullName,
             phone: cleanPhone,
             username: targetUsername,
+            email: targetUsername,
             password,
-            recoveryCode: cleanRecovery,
             role: requestedRole,
           }),
         });
@@ -304,7 +323,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
             }, 1600);
           } else {
             setSuccessMessage(
-              'تم تقديم طلب التسجيل بنجاح! تم حفظ بياناتك ورمز الأمان. حسابك حالياً في حالة "قيد المراجعة الإدارية".'
+              'تم تقديم طلب التسجيل بنجاح! حسابك حالياً في حالة "قيد المراجعة الإدارية".'
             );
             setPendingStatusUser({ username: targetUsername });
             setPassword('');
@@ -333,7 +352,6 @@ export const AuthModal: React.FC<AuthModalProps> = ({
           phone: cleanPhone,
           username: targetUsername,
           password,
-          recoveryCode: cleanRecovery,
           role: requestedRole,
         });
 
@@ -359,23 +377,101 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     }
   };
 
-  const handleResetPassword = async (e: React.FormEvent) => {
+  const handleSendResetCode = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    resetStates();
+
+    const cleanEmail = resetEmail
+      .replace(/[\u200B-\u200D\uFEFF\u200E\u200F\u202A-\u202E\u00A0]/g, '')
+      .trim()
+      .toLowerCase();
+
+    if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      setCleanError('يرجى إدخال بريدك الإلكتروني المسجل بشكل صحيح (مثال: name@gmail.com).');
+      return;
+    }
+
+    setLoading(true);
+    try {
+      const res = await fetch('/api/auth/forgot-password/send-code', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({ email: cleanEmail }),
+      });
+
+      const parsed = await safeFetchJson<any>(res);
+      if (parsed.ok && res.ok) {
+        setResetEmail(cleanEmail);
+        setResetOtpCode('');
+        setForgotStep('code');
+        setResendCooldown(60);
+        setSuccessMessage(
+          parsed.data?.message || `تم إرسال رمز التحقق المكون من 6 أرقام إلى ${cleanEmail}`
+        );
+        return;
+      }
+
+      if (res.status === 429 && parsed.data?.retryAfterSeconds) {
+        setResendCooldown(Number(parsed.data.retryAfterSeconds) || 60);
+      }
+      setCleanError(parsed.error || 'تعذر إرسال رمز التحقق إلى البريد الإلكتروني.');
+    } catch (err: any) {
+      console.error('Send OTP error:', err);
+      setCleanError('تعذر الاتصال بالخادم لإرسال رمز التحقق.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleVerifyResetCode = async (e: React.FormEvent) => {
     e.preventDefault();
     resetStates();
 
-    const { cleanUsername, raw: rawId } = normalizeAuthIdentifier(resetIdentifier);
-    const targetResetId = cleanUsername || rawId;
-    const cleanRecoveryCode = resetRecoveryCode.trim();
+    const arabicDigits = ['٠', '١', '٢', '٣', '٤', '٥', '٦', '٧', '٨', '٩'];
+    const cleanCode = resetOtpCode
+      .replace(/[٠-٩]/g, (d) => String(arabicDigits.indexOf(d)))
+      .replace(/\D/g, '')
+      .trim();
 
-    if (!targetResetId) {
-      setCleanError('يرجى إدخال اسم المستخدم أو رقم الجوال المسجل.');
+    if (cleanCode.length !== 6) {
+      setCleanError('يرجى إدخال رمز التحقق المكون من 6 أرقام.');
       return;
     }
 
-    if (!cleanRecoveryCode) {
-      setCleanError('يرجى إدخال رمز الأمان واستعادة كلمة المرور الذي حددته عند التسجيل.');
-      return;
+    setLoading(true);
+    try {
+      const res = await fetch('/api/auth/forgot-password/verify-code', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({
+          email: resetEmail,
+          code: cleanCode,
+        }),
+      });
+
+      const parsed = await safeFetchJson<any>(res);
+      if (parsed.ok && res.ok && parsed.data?.resetToken) {
+        setResetToken(parsed.data.resetToken);
+        setResetOtpCode('');
+        setForgotStep('new-password');
+        setSuccessMessage('تم التحقق من الرمز بنجاح! أدخل كلمة المرور الجديدة الآن.');
+        return;
+      }
+
+      setCleanError(parsed.error || 'رمز التحقق غير صحيح أو منتهي الصلاحية.');
+    } catch (err: any) {
+      console.error('Verify OTP error:', err);
+      setCleanError('تعذر الاتصال بالخادم للتحقق من الرمز.');
+    } finally {
+      setLoading(false);
     }
+  };
+
+  const handleCompletePasswordReset = async (e: React.FormEvent) => {
+    e.preventDefault();
+    resetStates();
 
     if (!resetNewPassword || resetNewPassword.length < 4) {
       setCleanError('يجب ألا تقل كلمة المرور الجديدة عن 4 خانات.');
@@ -383,75 +479,40 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     }
 
     if (resetNewPassword !== resetConfirmPassword) {
-      setCleanError('كلمتا المرور غير متطابقتين، يرجى التحقق.');
+      setCleanError('كلمتا المرور غير متطابقتين، يرجى التأكد.');
       return;
     }
 
     setLoading(true);
     try {
-      let isFallbackNeeded = false;
-      let serverErrorMsg = '';
+      const res = await fetch('/api/auth/forgot-password/complete-reset', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({
+          email: resetEmail,
+          resetToken,
+          newPassword: resetNewPassword,
+        }),
+      });
 
-      try {
-        const res = await fetch('/api/auth/reset-password', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          credentials: 'include',
-          body: JSON.stringify({
-            identifier: targetResetId,
-            recoveryCode: cleanRecoveryCode,
-            newPassword: resetNewPassword,
-          }),
-        });
-
-        const parsed = await safeFetchJson<any>(res);
-        if (parsed.ok && res.status === 200) {
-          setSuccessMessage('تم تعيين كلمة المرور بنجاح! يمكنك الآن تسجيل الدخول بها.');
-          setUsername(targetResetId);
-          setPassword('');
-          setResetNewPassword('');
-          setResetConfirmPassword('');
-          setResetRecoveryCode('');
-          setMode('login');
-          return;
-        }
-
-        if (res.status === 400 || res.status === 404) {
-          setCleanError(parsed.error || 'رمز الاستعادة غير صحيح أو الحساب غير موجود.');
-          return;
-        }
-
-        isFallbackNeeded = true;
-        serverErrorMsg = parsed.error || `خطأ (${res.status})`;
-      } catch (fetchErr: any) {
-        console.warn('[Auth] API /api/auth/reset-password fetch error, falling back to direct cloud Firestore:', fetchErr);
-        isFallbackNeeded = true;
-      }
-
-      if (isFallbackNeeded) {
-        console.log('[Auth] Attempting direct Cloud Firestore password reset fallback...');
-        const direct = await directResetPassword(
-          targetResetId,
-          cleanRecoveryCode,
-          resetNewPassword
+      const parsed = await safeFetchJson<any>(res);
+      if (parsed.ok && res.ok) {
+        const verifiedEmail = resetEmail;
+        resetForgotFlow();
+        setUsername(verifiedEmail);
+        setPassword('');
+        setMode('login');
+        setSuccessMessage(
+          parsed.data?.message || 'تم تغيير كلمة المرور بنجاح! يمكنك الآن تسجيل الدخول بكلمة المرور الجديدة.'
         );
-
-        if (direct.ok) {
-          setSuccessMessage('تم تعيين كلمة المرور بنجاح في السحابة! يمكنك الآن تسجيل الدخول بها.');
-          setUsername(targetResetId);
-          setPassword('');
-          setResetNewPassword('');
-          setResetConfirmPassword('');
-          setResetRecoveryCode('');
-          setMode('login');
-          return;
-        }
-
-        setCleanError(direct.error || serverErrorMsg || 'فشلت عملية تعيين كلمة المرور، يرجى التأكد من صحة رمز الأمان.');
+        return;
       }
+
+      setCleanError(parsed.error || 'تعذر حفظ كلمة المرور الجديدة، يرجى إعادة المحاولة.');
     } catch (err: any) {
-      console.error('Reset password error:', err);
-      setCleanError(err?.message || 'تعذر الاتصال بالخادم.');
+      console.error('Complete reset password error:', err);
+      setCleanError('تعذر الاتصال بالخادم.');
     } finally {
       setLoading(false);
     }
@@ -610,27 +671,65 @@ export const AuthModal: React.FC<AuthModalProps> = ({
               </div>
             ) : (
               /* Forgot password header */
-              <div className="mb-6 pb-4 border-b border-slate-100 flex items-center justify-between">
-                <div>
-                  <h3 className="text-xl font-bold text-slate-900 tracking-tight flex items-center gap-2">
-                    <KeyRound className="w-5 h-5 text-[#b08d24]" />
-                    استعادة وتعيين كلمة المرور
-                  </h3>
-                  <p className="text-xs text-slate-500 mt-1">
-                    أدخل بيانات التحقق ورمز الأمان لإعادة تعيين كلمة المرور
-                  </p>
+              <div className="mb-5 pb-4 border-b border-slate-100">
+                <div className="flex items-center justify-between mb-3">
+                  <div>
+                    <h3 className="text-xl font-bold text-slate-900 tracking-tight flex items-center gap-2">
+                      <KeyRound className="w-5 h-5 text-[#b08d24]" />
+                      استعادة وتعيين كلمة المرور
+                    </h3>
+                    <p className="text-xs text-slate-500 mt-1">
+                      {forgotStep === 'email' && 'أدخل بريدك الإلكتروني لإرسال رمز التحقق السري'}
+                      {forgotStep === 'code' && 'أدخل رمز التحقق المكون من 6 أرقام المرسل لبريدك'}
+                      {forgotStep === 'new-password' && 'أدخل كلمة المرور الجديدة لتحديث حسابك'}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMode('login');
+                      resetStates();
+                      resetForgotFlow();
+                    }}
+                    className="text-xs text-slate-600 hover:text-[#0f2a24] font-bold flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200/80 transition-colors cursor-pointer"
+                  >
+                    العودة
+                    <ArrowLeft className="w-3.5 h-3.5" />
+                  </button>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setMode('login');
-                    resetStates();
-                  }}
-                  className="text-xs text-slate-600 hover:text-[#0f2a24] font-bold flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200/80 transition-colors"
-                >
-                  العودة
-                  <ArrowLeft className="w-3.5 h-3.5" />
-                </button>
+
+                {/* 3-Step Indicator */}
+                <div className="grid grid-cols-3 gap-2 pt-1">
+                  <div
+                    className={`px-2.5 py-1.5 rounded-lg text-[11px] font-bold text-center border transition-colors ${
+                      forgotStep === 'email'
+                        ? 'bg-[#0f2a24] text-white border-[#0f2a24]'
+                        : 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                    }`}
+                  >
+                    1. البريد الإلكتروني
+                  </div>
+                  <div
+                    className={`px-2.5 py-1.5 rounded-lg text-[11px] font-bold text-center border transition-colors ${
+                      forgotStep === 'code'
+                        ? 'bg-[#0f2a24] text-white border-[#0f2a24]'
+                        : forgotStep === 'new-password'
+                        ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                        : 'bg-slate-50 text-slate-400 border-slate-200'
+                    }`}
+                  >
+                    2. رمز التحقق
+                  </div>
+                  <div
+                    className={`px-2.5 py-1.5 rounded-lg text-[11px] font-bold text-center border transition-colors ${
+                      forgotStep === 'new-password'
+                        ? 'bg-[#0f2a24] text-white border-[#0f2a24]'
+                        : 'bg-slate-50 text-slate-400 border-slate-200'
+                    }`}
+                  >
+                    3. كلمة المرور الجديدة
+                  </div>
+                </div>
               </div>
             )}
 
@@ -733,9 +832,9 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                       onClick={() => {
                         setMode('forgot');
                         resetStates();
-                        setResetIdentifier(username);
+                        resetForgotFlow(username.includes('@') ? username.trim().toLowerCase() : '');
                       }}
-                      className="text-[11px] text-[#0f2a24] hover:text-emerald-800 font-bold hover:underline transition-colors"
+                      className="text-[11px] text-[#0f2a24] hover:text-emerald-800 font-bold hover:underline transition-colors cursor-pointer"
                     >
                       نسيت كلمة المرور؟
                     </button>
@@ -971,31 +1070,6 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                   </div>
                 </div>
 
-                {/* Password Recovery Code (Key Request) */}
-                <div className="bg-slate-50/80 p-3.5 rounded-xl border border-emerald-200/60">
-                  <label className="block text-xs font-bold text-[#0f2a24] mb-1">
-                    رمز استعادة كلمة المرور (رمز الأمان السري) <span className="text-red-500">*</span>
-                  </label>
-                  <div className="relative">
-                    <input
-                      id="register-recovery-code-input"
-                      type="text"
-                      value={recoveryCode}
-                      onChange={(e) => setRecoveryCode(e.target.value)}
-                      placeholder="اكتب رمزاً سرياً تحفظه (مثال: 9988 أو كود خاص)..."
-                      className="w-full pl-3 pr-9 py-2 bg-white border border-slate-300 rounded-lg text-sm font-mono text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#0f2a24] transition-all"
-                      required
-                    />
-                    <KeyRound className="w-4 h-4 text-emerald-700 absolute right-3 top-2.5 pointer-events-none" />
-                  </div>
-                  <div className="flex items-start gap-1.5 mt-2 text-[11px] text-slate-600">
-                    <HelpCircle className="w-3.5 h-3.5 shrink-0 text-emerald-700 mt-0.5" />
-                    <span>
-                      احفظ هذا الرمز جيداً؛ سيمكّنك من إعادة تعيين كلمة المرور ذاتياً في أي وقت دون الرجوع للإدارة.
-                    </span>
-                  </div>
-                </div>
-
                 <button
                   id="register-submit-btn"
                   type="submit"
@@ -1017,115 +1091,223 @@ export const AuthModal: React.FC<AuthModalProps> = ({
               </form>
             )}
 
-            {/* ================= MODE 3: FORGOT PASSWORD FORM ================= */}
+            {/* ================= MODE 3: FORGOT PASSWORD 3-STEP EMAIL OTP FLOW ================= */}
             {mode === 'forgot' && (
-              <form onSubmit={handleResetPassword} className="space-y-3.5">
-                <div className="bg-amber-50/70 border border-amber-200/80 rounded-xl p-3.5 text-xs text-amber-900 leading-relaxed">
-                  أدخل اسم المستخدم أو رقم الجوال المسجل، مع رمز الأمان الذي حددته، لتعيين كلمة مرور جديدة فوراً في السحابة.
-                </div>
-
-                <div>
-                  <label className="block text-xs font-bold text-slate-700 mb-1">
-                    اسم المستخدم أو رقم الجوال <span className="text-red-500">*</span>
-                  </label>
-                  <div className="relative">
-                    <input
-                      id="reset-identifier-input"
-                      type="text"
-                      value={resetIdentifier}
-                      onChange={(e) => setResetIdentifier(e.target.value)}
-                      placeholder="اسم المستخدم أو رقم الجوال..."
-                      className="w-full pl-3.5 pr-10 py-2.5 bg-slate-50/70 border border-slate-200 rounded-xl text-sm text-slate-900 focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#0f2a24]/20 focus:border-[#0f2a24] transition-all"
-                      required
-                    />
-                    <UserIcon className="w-4 h-4 text-slate-400 absolute right-3.5 top-3 pointer-events-none" />
-                  </div>
-                </div>
-
-                <div>
-                  <label className="block text-xs font-bold text-slate-700 mb-1">
-                    رمز استعادة كلمة المرور (رمز الأمان) <span className="text-red-500">*</span>
-                  </label>
-                  <div className="relative">
-                    <input
-                      id="reset-recovery-code-input"
-                      type="text"
-                      value={resetRecoveryCode}
-                      onChange={(e) => setResetRecoveryCode(e.target.value)}
-                      placeholder="أدخل الرمز السري الخاص بك..."
-                      className="w-full pl-3.5 pr-10 py-2.5 bg-slate-50/70 border border-slate-200 rounded-xl text-sm font-mono text-slate-900 focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#0f2a24]/20 focus:border-[#0f2a24] transition-all"
-                      required
-                    />
-                    <KeyRound className="w-4 h-4 text-slate-400 absolute right-3.5 top-3 pointer-events-none" />
-                  </div>
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <div>
-                    <label className="block text-xs font-bold text-slate-700 mb-1">
-                      كلمة المرور الجديدة <span className="text-red-500">*</span>
-                    </label>
-                    <div className="relative">
-                      <input
-                        id="reset-new-password-input"
-                        type="password"
-                        value={resetNewPassword}
-                        onChange={(e) => setResetNewPassword(e.target.value)}
-                        placeholder="الجديدة (4 خانات+)..."
-                        className="w-full pl-3 pr-9 py-2.5 bg-slate-50/70 border border-slate-200 rounded-xl text-sm text-slate-900 focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#0f2a24]/20 focus:border-[#0f2a24] transition-all"
-                        required
-                      />
-                      <Lock className="w-4 h-4 text-slate-400 absolute right-3 top-3 pointer-events-none" />
+              <div className="space-y-4">
+                {forgotStep === 'email' && (
+                  <form onSubmit={handleSendResetCode} className="space-y-4">
+                    <div className="bg-amber-50/70 border border-amber-200/80 rounded-xl p-3.5 text-xs text-amber-900 leading-relaxed">
+                      أدخل البريد الإلكتروني المسجل بحسابك، وسنقوم بإرسال رمز تحقق مكون من 6 أرقام إليه فوراً لإعادة تعيين كلمة المرور.
                     </div>
-                  </div>
 
-                  <div>
-                    <label className="block text-xs font-bold text-slate-700 mb-1">
-                      تأكيد كلمة المرور <span className="text-red-500">*</span>
-                    </label>
-                    <div className="relative">
-                      <input
-                        id="reset-confirm-password-input"
-                        type="password"
-                        value={resetConfirmPassword}
-                        onChange={(e) => setResetConfirmPassword(e.target.value)}
-                        placeholder="إعادة إدخال الجديدة..."
-                        className="w-full pl-3 pr-9 py-2.5 bg-slate-50/70 border border-slate-200 rounded-xl text-sm text-slate-900 focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#0f2a24]/20 focus:border-[#0f2a24] transition-all"
-                        required
-                      />
-                      <Lock className="w-4 h-4 text-slate-400 absolute right-3 top-3 pointer-events-none" />
+                    <div>
+                      <label className="block text-xs font-bold text-slate-700 mb-1.5">
+                        البريد الإلكتروني المسجل <span className="text-red-500">*</span>
+                      </label>
+                      <div className="relative">
+                        <input
+                          id="reset-email-input"
+                          type="email"
+                          dir="ltr"
+                          value={resetEmail}
+                          onChange={(e) => setResetEmail(e.target.value)}
+                          placeholder="name@gmail.com"
+                          className="w-full pl-3.5 pr-10 py-3 bg-slate-50/70 border border-slate-200 rounded-xl text-sm text-slate-900 font-mono text-left focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#0f2a24]/20 focus:border-[#0f2a24] transition-all"
+                          required
+                        />
+                        <Mail className="w-4 h-4 text-slate-400 absolute right-3.5 top-3.5 pointer-events-none" />
+                      </div>
                     </div>
-                  </div>
-                </div>
 
-                <div className="flex items-center gap-2 pt-2">
-                  <button
-                    id="reset-submit-btn"
-                    type="submit"
-                    disabled={loading}
-                    className="flex-1 py-3 px-4 bg-[#0f2a24] hover:bg-[#153a32] text-white text-xs sm:text-sm font-bold rounded-xl shadow-xs transition-colors flex items-center justify-center gap-2 disabled:opacity-50"
-                  >
-                    {loading ? (
-                      'جارِ التحديث في السحابة...'
-                    ) : (
-                      <>
-                        <CheckCircle2 className="w-4 h-4 text-emerald-400" />
-                        تأكيد تعيين كلمة المرور
-                      </>
-                    )}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setMode('login');
-                      resetStates();
-                    }}
-                    className="px-4 py-3 bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold rounded-xl transition-colors"
-                  >
-                    إلغاء
-                  </button>
-                </div>
-              </form>
+                    <div className="flex items-center gap-2 pt-1">
+                      <button
+                        id="reset-send-code-btn"
+                        type="submit"
+                        disabled={loading}
+                        className="flex-1 py-3 px-4 bg-[#0f2a24] hover:bg-[#153a32] text-white text-xs sm:text-sm font-bold rounded-xl shadow-xs transition-colors flex items-center justify-center gap-2 disabled:opacity-50 cursor-pointer"
+                      >
+                        {loading ? (
+                          <>
+                            <span className="w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin"></span>
+                            <span>جارِ إرسال الرمز...</span>
+                          </>
+                        ) : (
+                          <>
+                            <Send className="w-4 h-4 text-emerald-400" />
+                            <span>إرسال رمز التحقق إلى البريد</span>
+                          </>
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setMode('login');
+                          resetStates();
+                          resetForgotFlow();
+                        }}
+                        className="px-4 py-3 bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold rounded-xl transition-colors cursor-pointer"
+                      >
+                        إلغاء
+                      </button>
+                    </div>
+                  </form>
+                )}
+
+                {forgotStep === 'code' && (
+                  <form onSubmit={handleVerifyResetCode} className="space-y-4">
+                    <div className="bg-emerald-50/80 border border-emerald-200 rounded-xl p-3.5 text-xs text-emerald-900 leading-relaxed">
+                      تم إرسال رمز التحقق إلى البريد الإلكتروني:
+                      <div dir="ltr" className="font-mono font-bold text-[#0f2a24] mt-1 text-left">
+                        {resetEmail}
+                      </div>
+                      <span className="block text-[11px] text-emerald-700 mt-1">
+                        تحقق من صندوق الوارد أو الرسائل غير المرغوب فيها (Spam)، ثم أدخل الرمز المكون من 6 أرقام.
+                      </span>
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-bold text-slate-700 mb-1.5">
+                        رمز التحقق المكون من 6 أرقام <span className="text-red-500">*</span>
+                      </label>
+                      <div className="relative">
+                        <input
+                          id="reset-otp-code-input"
+                          type="text"
+                          inputMode="numeric"
+                          dir="ltr"
+                          maxLength={6}
+                          value={resetOtpCode}
+                          onChange={(e) => setResetOtpCode(e.target.value)}
+                          placeholder="000000"
+                          className="w-full py-3 px-4 bg-slate-50/70 border border-slate-200 rounded-xl text-xl font-mono font-bold tracking-[0.5em] text-center text-slate-900 focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#0f2a24]/20 focus:border-[#0f2a24] transition-all"
+                          required
+                        />
+                      </div>
+                    </div>
+
+                    <div className="flex items-center justify-between text-xs">
+                      <button
+                        type="button"
+                        disabled={resendCooldown > 0 || loading}
+                        onClick={() => handleSendResetCode()}
+                        className="font-bold text-[#0f2a24] hover:underline disabled:text-slate-400 disabled:no-underline cursor-pointer"
+                      >
+                        {resendCooldown > 0
+                          ? `إعادة إرسال الرمز بعد ${resendCooldown} ثانية`
+                          : 'إعادة إرسال الرمز'}
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setForgotStep('email');
+                          resetStates();
+                        }}
+                        className="text-slate-600 hover:text-slate-900 font-semibold cursor-pointer"
+                      >
+                        تغيير البريد الإلكتروني
+                      </button>
+                    </div>
+
+                    <button
+                      id="reset-verify-code-btn"
+                      type="submit"
+                      disabled={loading}
+                      className="w-full py-3 px-4 bg-[#0f2a24] hover:bg-[#153a32] text-white text-xs sm:text-sm font-bold rounded-xl shadow-xs transition-colors flex items-center justify-center gap-2 disabled:opacity-50 cursor-pointer"
+                    >
+                      {loading ? (
+                        <>
+                          <span className="w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin"></span>
+                          <span>جارِ التحقق من الرمز...</span>
+                        </>
+                      ) : (
+                        <>
+                          <ShieldCheck className="w-4 h-4 text-emerald-400" />
+                          <span>تحقق من الرمز</span>
+                        </>
+                      )}
+                    </button>
+                  </form>
+                )}
+
+                {forgotStep === 'new-password' && (
+                  <form onSubmit={handleCompletePasswordReset} className="space-y-4">
+                    <div className="bg-emerald-50 border border-emerald-200 rounded-xl p-3.5 text-xs text-emerald-900 flex items-center gap-2">
+                      <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                      <span>تم التحقق من البريد الإلكتروني بنجاح. أدخل الآن كلمة المرور الجديدة لحسابك.</span>
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-bold text-slate-700 mb-1.5">
+                        كلمة المرور الجديدة <span className="text-red-500">*</span>
+                      </label>
+                      <div className="relative">
+                        <input
+                          id="reset-new-password-input"
+                          type={showResetNewPass ? 'text' : 'password'}
+                          value={resetNewPassword}
+                          onChange={(e) => setResetNewPassword(e.target.value)}
+                          placeholder="أدخل كلمة المرور الجديدة (4 خانات+)..."
+                          className="w-full pl-10 pr-10 py-3 bg-slate-50/70 border border-slate-200 rounded-xl text-sm text-slate-900 focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#0f2a24]/20 focus:border-[#0f2a24] transition-all"
+                          required
+                        />
+                        <Lock className="w-4 h-4 text-slate-400 absolute right-3.5 top-3.5 pointer-events-none" />
+                        <button
+                          type="button"
+                          onClick={() => setShowResetNewPass(!showResetNewPass)}
+                          className="absolute left-3.5 top-3.5 text-slate-400 hover:text-slate-600"
+                        >
+                          {showResetNewPass ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                        </button>
+                      </div>
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-bold text-slate-700 mb-1.5">
+                        تأكيد كلمة المرور الجديدة <span className="text-red-500">*</span>
+                      </label>
+                      <div className="relative">
+                        <input
+                          id="reset-confirm-password-input"
+                          type={showResetConfirmPass ? 'text' : 'password'}
+                          value={resetConfirmPassword}
+                          onChange={(e) => setResetConfirmPassword(e.target.value)}
+                          placeholder="أعد إدخال كلمة المرور الجديدة..."
+                          className="w-full pl-10 pr-10 py-3 bg-slate-50/70 border border-slate-200 rounded-xl text-sm text-slate-900 focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#0f2a24]/20 focus:border-[#0f2a24] transition-all"
+                          required
+                        />
+                        <Lock className="w-4 h-4 text-slate-400 absolute right-3.5 top-3.5 pointer-events-none" />
+                        <button
+                          type="button"
+                          onClick={() => setShowResetConfirmPass(!showResetConfirmPass)}
+                          className="absolute left-3.5 top-3.5 text-slate-400 hover:text-slate-600"
+                        >
+                          {showResetConfirmPass ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                        </button>
+                      </div>
+                    </div>
+
+                    <button
+                      id="reset-submit-btn"
+                      type="submit"
+                      disabled={loading}
+                      className="w-full py-3 px-4 bg-[#0f2a24] hover:bg-[#153a32] text-white text-xs sm:text-sm font-bold rounded-xl shadow-xs transition-colors flex items-center justify-center gap-2 disabled:opacity-50 cursor-pointer"
+                    >
+                      {loading ? (
+                        <>
+                          <span className="w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin"></span>
+                          <span>جارِ حفظ كلمة المرور الجديدة...</span>
+                        </>
+                      ) : (
+                        <>
+                          <CheckCircle2 className="w-4 h-4 text-emerald-400" />
+                          <span>حفظ كلمة المرور والعودة لتسجيل الدخول</span>
+                        </>
+                      )}
+                    </button>
+                  </form>
+                )}
+              </div>
             )}
           </div>
 

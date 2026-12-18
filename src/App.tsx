@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useCallback, Suspense, lazy } from 'react';
+import React, { useState, useEffect, useRef, useCallback, Suspense } from 'react';
 import { Header, ActiveView } from './components/Header';
 import { AuthModal } from './components/AuthModal';
 import { AdminLogin } from './components/AdminLogin';
@@ -10,9 +10,11 @@ import { AboutPlatformView } from './components/AboutPlatformView';
 import { ContactUsView } from './components/ContactUsView';
 import { ProfessionalsDirectoryView } from './components/ProfessionalsDirectoryView';
 import { MobileBottomNav } from './components/MobileBottomNav';
+import { ModuleErrorBoundary } from './components/common/ModuleErrorBoundary';
 import { User, SystemBranding, PlatformAboutData, ContactInfo } from './types';
 import { Scale, ShieldAlert, Clock, LogOut, ArrowRight, BookOpen, Loader2 } from 'lucide-react';
 import { initGlobalSync, useSync } from './utils/sync';
+import { lazyWithRetry } from './utils/lazyWithRetry';
 import {
   directFetchBrandingFromFirestore,
   directFetchPlatformAboutFromFirestore,
@@ -21,11 +23,11 @@ import {
   subscribeToAdminInFirestore,
 } from './services/clientFirestore';
 
-// Lazy loading heavy modular components to drastically optimize initial page load
-const AdminPortal = lazy(() => import('./components/AdminPortal'));
-const ChatPortal = lazy(() => import('./components/ChatPortal'));
-const SanadWelcomeModal = lazy(() => import('./components/SanadWelcomeModal'));
-const SubmitLawModal = lazy(() => import('./components/SubmitLawModal'));
+// Lazy loading heavy modular components with automatic retry on transient module fetch errors
+const AdminPortal = lazyWithRetry(() => import('./components/AdminPortal'), 'AdminPortal');
+const ChatPortal = lazyWithRetry(() => import('./components/ChatPortal'), 'ChatPortal');
+const SanadWelcomeModal = lazyWithRetry(() => import('./components/SanadWelcomeModal'), 'SanadWelcomeModal');
+const SubmitLawModal = lazyWithRetry(() => import('./components/SubmitLawModal'), 'SubmitLawModal');
 
 // Elegant Minimalist Suspense Fallback
 const ModuleLoadingFallback: React.FC<{ label?: string }> = ({ label = 'جاري تحميل الوحدة...' }) => (
@@ -652,24 +654,42 @@ export default function App() {
         {activeView === 'admin-portal' && (
           <div>
             {currentAdmin ? (
-              <Suspense fallback={<ModuleLoadingFallback label="جاري تحميل لوحة تحكم إدارة المنظومة..." />}>
-                <AdminPortal
-                  currentAdmin={currentAdmin}
-                  onLawsUpdated={fetchLawsCount}
-                  onBrandingUpdated={(newBranding) => {
-                    setBranding(newBranding);
-                    if (newBranding.systemName) {
-                      document.title = newBranding.systemName;
-                    }
-                  }}
-                  onAboutUpdated={(newAbout) => {
-                    setPlatformAbout(newAbout);
-                  }}
-                  onContactUpdated={(newContact) => {
-                    setContactInfo(newContact);
-                  }}
-                />
-              </Suspense>
+              <ModuleErrorBoundary moduleLabel="لوحة تحكم المسؤول" onBackHome={() => setActiveView('home')}>
+                <Suspense fallback={<ModuleLoadingFallback label="جاري تحميل لوحة تحكم إدارة المنظومة..." />}>
+                  <AdminPortal
+                    currentAdmin={currentAdmin}
+                    onAdminUpdated={(updatedAdmin) => {
+                      setCurrentAdmin(updatedAdmin);
+                      try {
+                        localStorage.setItem('pal_tax_admin', JSON.stringify(updatedAdmin));
+                      } catch {}
+                      setCurrentUser((prev) => {
+                        if (prev && (prev.id === 'admin_master' || prev.role === 'admin')) {
+                          const nextUser = { ...prev, username: updatedAdmin.username };
+                          try {
+                            localStorage.setItem('pal_tax_user', JSON.stringify(nextUser));
+                          } catch {}
+                          return nextUser;
+                        }
+                        return prev;
+                      });
+                    }}
+                    onLawsUpdated={fetchLawsCount}
+                    onBrandingUpdated={(newBranding) => {
+                      setBranding(newBranding);
+                      if (newBranding.systemName) {
+                        document.title = newBranding.systemName;
+                      }
+                    }}
+                    onAboutUpdated={(newAbout) => {
+                      setPlatformAbout(newAbout);
+                    }}
+                    onContactUpdated={(newContact) => {
+                      setContactInfo(newContact);
+                    }}
+                  />
+                </Suspense>
+              </ModuleErrorBoundary>
             ) : (
               <div className="max-w-md mx-auto my-12 p-6 bg-white rounded-xl border border-red-200 text-center shadow-xs">
                 <ShieldAlert className="w-12 h-12 text-red-500 mx-auto mb-3" />
@@ -812,16 +832,18 @@ export default function App() {
                 </div>
               </div>
             ) : (
-              <Suspense fallback={<ModuleLoadingFallback label="جاري تحميل المستشار الذكي (سَنَد)..." />}>
-                <ChatPortal
-                  currentUser={getEffectiveUser()}
-                  lawsCount={lawsCount}
-                  branding={branding}
-                  onLogout={handleLogout}
-                  onOpenSubmitLaw={() => setShowSubmitLawModal(true)}
-                  onBackToHome={() => setActiveView('home')}
-                />
-              </Suspense>
+              <ModuleErrorBoundary moduleLabel="المستشار الذكي (سَنَد)" onBackHome={() => setActiveView('home')}>
+                <Suspense fallback={<ModuleLoadingFallback label="جاري تحميل المستشار الذكي (سَنَد)..." />}>
+                  <ChatPortal
+                    currentUser={getEffectiveUser()}
+                    lawsCount={lawsCount}
+                    branding={branding}
+                    onLogout={handleLogout}
+                    onOpenSubmitLaw={() => setShowSubmitLawModal(true)}
+                    onBackToHome={() => setActiveView('home')}
+                  />
+                </Suspense>
+              </ModuleErrorBoundary>
             )}
           </div>
         )}

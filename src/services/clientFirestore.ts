@@ -647,25 +647,34 @@ export async function directRegisterUser(payload: {
   phone: string;
   username: string;
   password: string;
-  recoveryCode: string;
+  recoveryCode?: string;
   role?: string;
 }): Promise<DirectAuthResult> {
-  let cleanPrefix = String(payload.username || '')
+  const rawInput = String(payload.username || '')
     .trim()
     .toLowerCase()
-    .replace(/[\u200B-\u200D\uFEFF\u200E\u200F\u202A-\u202E\u00A0]/g, '')
-    .replace(/^@+/, '')
-    .replace(/@.*$/, '')
-    .replace(/[^\w\.\-\_]/g, '');
+    .replace(/[\u200B-\u200D\uFEFF\u200E\u200F\u202A-\u202E\u00A0]/g, '');
 
-  if (!cleanPrefix) {
-    cleanPrefix = 'user_' + Math.random().toString(36).substring(2, 6);
+  const hasValidEmail = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(rawInput);
+  let trimmedUsername = rawInput;
+  let userEmail = '';
+
+  if (hasValidEmail) {
+    trimmedUsername = rawInput;
+    userEmail = rawInput;
+  } else {
+    let cleanPrefix = rawInput
+      .replace(/^@+/, '')
+      .replace(/@.*$/, '')
+      .replace(/[^\w\.\-\_]/g, '');
+    if (!cleanPrefix) {
+      cleanPrefix = 'user_' + Math.random().toString(36).substring(2, 6);
+    }
+    trimmedUsername = `${cleanPrefix}@sanadtax.com`;
   }
-
-  const trimmedUsername = `${cleanPrefix}@sanadtax.com`;
   const trimmedPhone = payload.phone.trim();
   const trimmedFullName = payload.fullName.trim();
-  const trimmedRecoveryCode = payload.recoveryCode.trim();
+  const trimmedRecoveryCode = String(payload.recoveryCode || '').trim();
 
   // Local storage duplicate check first (fast & quota-proof)
   try {
@@ -676,7 +685,7 @@ export async function directRegisterUser(payload: {
         if (Array.isArray(list)) {
           const uMatch = list.find((u: any) => u && isMatchingUser(u, trimmedUsername));
           if (uMatch) {
-            return { ok: false, error: 'اسم المستخدم مستخدم بالفعل، يرجى اختيار اسم آخر.' };
+            return { ok: false, error: 'البريد الإلكتروني أو اسم المستخدم مستخدم بالفعل، يرجى اختيار آخر.' };
           }
           const pMatch = list.find((u: any) => u && isMatchingUser(u, trimmedPhone));
           if (pMatch) {
@@ -707,6 +716,7 @@ export async function directRegisterUser(payload: {
   const userData: any = {
     id: newUserId,
     username: trimmedUsername,
+    ...(userEmail ? { email: userEmail } : {}),
     fullName: trimmedFullName,
     phone: trimmedPhone,
     recoveryCode: trimmedRecoveryCode,
@@ -725,6 +735,7 @@ export async function directRegisterUser(payload: {
   const safeUser: User = {
     id: userData.id,
     username: userData.username,
+    ...(userEmail ? { email: userEmail } : {}),
     fullName: userData.fullName,
     phone: userData.phone,
     role: userData.role,
@@ -787,32 +798,28 @@ export async function directLoginUser(
   const rawId = String(identifier || '').trim();
   const rawPass = String(password || '').trim();
 
-  // 0. Check admin credentials directly against Cloud Firestore (system_settings/admin_credentials)
-  const cleanId = rawId.toLowerCase().replace(/[@#]/g, '');
-  if (cleanId === 'admin' || rawId.toLowerCase() === 'admin') {
-    const isAdminValid = await directVerifyAdminLogin(rawPass);
-    if (!isAdminValid) {
+  // 0. Fast-path check for default 'admin' identifier against Cloud Firestore (system_settings/admin_credentials)
+  const cleanId = rawId.toLowerCase().replace(/^[@#]+/, '');
+  if (cleanId === 'admin') {
+    const adminCheck = await directVerifyAdminCredentials(rawId, rawPass);
+    if (adminCheck.ok) {
+      const adminUser: User = {
+        id: 'admin_master',
+        username: adminCheck.username || 'admin',
+        fullName: 'مسؤول النظام العام',
+        phone: '',
+        role: 'admin',
+        status: 'approved',
+        createdAt: new Date().toISOString(),
+        isSubscribed: true,
+        subscriptionStatus: 'active',
+      };
       return {
-        ok: false,
-        error: 'بيانات الدخول أو كلمة المرور غير صحيحة',
+        ok: true,
+        message: 'تم تسجيل دخول المسؤول بنجاح',
+        user: adminUser,
       };
     }
-    const adminUser: User = {
-      id: 'admin_master',
-      username: 'admin',
-      fullName: 'مسؤول النظام العام',
-      phone: '',
-      role: 'admin',
-      status: 'approved',
-      createdAt: new Date().toISOString(),
-      isSubscribed: true,
-      subscriptionStatus: 'active',
-    };
-    return {
-      ok: true,
-      message: 'تم تسجيل دخول المسؤول بنجاح',
-      user: adminUser,
-    };
   }
 
   // 1. Local Cache check first (instant offline & quota-proof access)
@@ -919,6 +926,26 @@ export async function directLoginUser(
     }
 
     if (!matchedUser) {
+      // Check if identifier matches a customized admin username stored in Cloud Firestore
+      const customAdminCheck = await directVerifyAdminCredentials(rawId, rawPass);
+      if (customAdminCheck.ok) {
+        const adminUser: User = {
+          id: 'admin_master',
+          username: customAdminCheck.username || rawId,
+          fullName: 'مسؤول النظام العام',
+          phone: '',
+          role: 'admin',
+          status: 'approved',
+          createdAt: new Date().toISOString(),
+          isSubscribed: true,
+          subscriptionStatus: 'active',
+        };
+        return {
+          ok: true,
+          message: 'تم تسجيل دخول المسؤول بنجاح',
+          user: adminUser,
+        };
+      }
       return { ok: false, error: 'بيانات الدخول أو كلمة المرور غير صحيحة.' };
     }
 
@@ -1218,18 +1245,40 @@ export async function directVerifyAdminLogin(candidatePassword: string): Promise
   return verifyAdminPassword(rawPass, cloudCreds, 'admin123');
 }
 
+export async function directVerifyAdminCredentials(
+  candidateUsername: string,
+  candidatePassword: string
+): Promise<{ ok: boolean; username?: string }> {
+  const rawUser = String(candidateUsername || '').trim();
+  const rawPass = String(candidatePassword || '').trim();
+  if (!rawUser || !rawPass) return { ok: false };
+
+  const cloudCreds = await directFetchAdminCredentialsFromFirestore();
+  const activeUsername = (cloudCreds?.username || 'admin').trim();
+  const activeLower = activeUsername.toLowerCase();
+  const rawLower = rawUser.toLowerCase();
+  const strippedLeading = rawLower.replace(/^[@#]+/, '');
+
+  if (rawLower !== activeLower && strippedLeading !== activeLower) {
+    return { ok: false };
+  }
+
+  const isValid = await verifyAdminPassword(rawPass, cloudCreds, 'admin123');
+  if (!isValid) return { ok: false };
+
+  return { ok: true, username: activeUsername };
+}
+
 export async function directChangeAdminPasswordInFirestore(
   currentPassword: string,
-  newPassword: string
-): Promise<{ ok: boolean; error?: string; message?: string }> {
+  newPassword?: string,
+  newUsername?: string
+): Promise<{ ok: boolean; error?: string; message?: string; username?: string }> {
   const curPass = String(currentPassword || '').trim();
   const nextPass = String(newPassword || '').trim();
 
-  if (!curPass || !nextPass) {
-    return { ok: false, error: 'يرجى إدخال كلمة المرور الحالية والجديدة.' };
-  }
-  if (nextPass.length < 6) {
-    return { ok: false, error: 'يجب ألا تقل كلمة المرور الجديدة عن 6 أحرف أو أرقام.' };
+  if (!curPass) {
+    return { ok: false, error: 'يرجى إدخال كلمة المرور الحالية.' };
   }
 
   const db = getClientDb(true);
@@ -1239,28 +1288,76 @@ export async function directChangeAdminPasswordInFirestore(
 
   try {
     const existingCreds = await directFetchAdminCredentialsFromFirestore();
+    const currentUsername = (existingCreds?.username || 'admin').trim();
+    const requestedUsername = newUsername !== undefined ? String(newUsername).trim() : currentUsername;
+    const targetUsername = requestedUsername || currentUsername;
+
+    if (targetUsername.length < 3 || targetUsername.length > 50) {
+      return { ok: false, error: 'يجب أن يتراوح طول اسم مستخدم المسؤول بين 3 و 50 حرفاً.' };
+    }
+    if (/\s/.test(targetUsername)) {
+      return { ok: false, error: 'اسم مستخدم المسؤول يجب ألا يحتوي على مسافات.' };
+    }
+
+    const usernameChanged = targetUsername !== currentUsername;
+    const passwordProvided = nextPass.length > 0;
+
+    if (!usernameChanged && !passwordProvided) {
+      return { ok: false, error: 'يرجى تعديل اسم المستخدم أو إدخال كلمة مرور جديدة للتحديث.' };
+    }
+    if (passwordProvided && nextPass.length < 6) {
+      return { ok: false, error: 'يجب ألا تقل كلمة المرور الجديدة عن 6 أحرف أو أرقام.' };
+    }
+
     const isValid = await verifyAdminPassword(curPass, existingCreds, 'admin123');
     if (!isValid) {
       return { ok: false, error: 'كلمة المرور الحالية غير صحيحة.' };
     }
 
-    const { passwordHash, salt, iterations } = await hashAdminPassword(nextPass);
+    let passwordHash: string;
+    let salt: string;
+    let iterations: number;
+
+    if (passwordProvided) {
+      const hashed = await hashAdminPassword(nextPass);
+      passwordHash = hashed.passwordHash;
+      salt = hashed.salt;
+      iterations = hashed.iterations;
+    } else if (existingCreds?.passwordHash && existingCreds?.salt) {
+      passwordHash = existingCreds.passwordHash;
+      salt = existingCreds.salt;
+      iterations = existingCreds.iterations || 100000;
+    } else {
+      const hashed = await hashAdminPassword(curPass);
+      passwordHash = hashed.passwordHash;
+      salt = hashed.salt;
+      iterations = hashed.iterations;
+    }
+
     const credRef = doc(db, 'system_settings', 'admin_credentials');
     await setDoc(credRef, {
-      username: 'admin',
+      username: targetUsername,
       passwordHash,
       salt,
       iterations,
       updatedAt: new Date().toISOString(),
     });
 
+    const message =
+      usernameChanged && passwordProvided
+        ? `تم تحديث اسم مستخدم المسؤول (${targetUsername}) وكلمة المرور وحفظهما سحابياً بنجاح.`
+        : usernameChanged
+          ? `تم تحديث اسم مستخدم المسؤول إلى (${targetUsername}) وحفظه سحابياً بنجاح.`
+          : 'تم تغيير كلمة مرور مسؤول النظام وحفظها سحابياً بنجاح.';
+
     return {
       ok: true,
-      message: 'تم تغيير كلمة مرور مسؤول النظام وحفظها سحابياً بنجاح.',
+      username: targetUsername,
+      message,
     };
   } catch (err) {
     handleClientFirestoreError('directChangeAdminPasswordInFirestore', err);
-    return { ok: false, error: 'تعذر حفظ كلمة المرور الجديدة في السحابة، يرجى المحاولة مجدداً.' };
+    return { ok: false, error: 'تعذر حفظ بيانات المسؤول الجديدة في السحابة، يرجى المحاولة مجدداً.' };
   }
 }
 

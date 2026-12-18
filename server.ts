@@ -28,10 +28,12 @@ if (typeof (globalThis as any).Path2D === 'undefined') {
 import express from 'express';
 import path from 'path';
 import fs from 'fs';
+import crypto from 'crypto';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import dotenv from 'dotenv';
 import { BUNDLED_PALESTINE_LAWS } from './src/data/bundledLaws';
 import { findKnownPalestinianDecree, PALESTINIAN_KNOWN_DECREES } from './server/palestinianDecrees';
+import { sendPasswordResetOtpEmail } from './server/email.ts';
 // Vite is dynamically imported in local dev mode
 import {
   initFirestore,
@@ -96,6 +98,9 @@ import {
   saveProfessionalTypesToFirestore,
   fetchProfessionalServicesFromFirestore,
   saveProfessionalServicesToFirestore,
+  savePasswordResetToFirestore,
+  fetchPasswordResetFromFirestore,
+  deletePasswordResetFromFirestore,
   onDatabaseChange,
   isQuotaExceeded,
 } from './server/firestore.ts';
@@ -110,6 +115,7 @@ import type {
   StoredContactPhoneItem,
   StoredConversation,
   StoredLawRequest,
+  StoredPasswordResetChallenge,
 } from './server/firestore.ts';
 import { normalizeAuthIdentifier, isMatchingUser } from './src/utils/authUtils.ts';
 import { normalizeAndFixArabicText, isMojibakeText, isCorruptedArabicPdfText } from './src/utils/arabicText.ts';
@@ -1674,45 +1680,67 @@ const ADMIN_CREDENTIALS = {
   password: process.env.ADMIN_PASSWORD || 'admin123',
 };
 
-async function getActiveAdminCredentials(): Promise<StoredAdminCredentials | null> {
-  if (db.adminCredentials && db.adminCredentials.passwordHash && db.adminCredentials.salt) {
+let lastAdminCredsSyncAt = 0;
+
+async function getActiveAdminCredentials(forceFresh = false): Promise<StoredAdminCredentials | null> {
+  const now = Date.now();
+  const shouldRefreshCloud = forceFresh || now - lastAdminCredsSyncAt > 10_000;
+
+  if (!shouldRefreshCloud && db.adminCredentials && db.adminCredentials.passwordHash && db.adminCredentials.salt) {
     return db.adminCredentials;
   }
 
-  try {
-    const diskPath = path.join(process.cwd(), 'data', 'db.json');
-    if (fs.existsSync(diskPath)) {
-      const diskData = JSON.parse(fs.readFileSync(diskPath, 'utf-8'));
-      if (diskData?.adminCredentials?.passwordHash && diskData?.adminCredentials?.salt) {
-        db.adminCredentials = diskData.adminCredentials;
-        return diskData.adminCredentials;
+  if (!db.adminCredentials || !db.adminCredentials.passwordHash || !db.adminCredentials.salt) {
+    try {
+      const diskPath = path.join(process.cwd(), 'data', 'db.json');
+      if (fs.existsSync(diskPath)) {
+        const diskData = JSON.parse(fs.readFileSync(diskPath, 'utf-8'));
+        if (diskData?.adminCredentials?.passwordHash && diskData?.adminCredentials?.salt) {
+          db.adminCredentials = diskData.adminCredentials;
+        }
       }
+    } catch (diskErr) {
+      console.warn('Disk admin credentials check notice:', diskErr);
     }
-  } catch (diskErr) {
-    console.warn('Disk admin credentials check notice:', diskErr);
   }
 
-  if (!isQuotaExceeded()) {
+  if (shouldRefreshCloud && !isQuotaExceeded()) {
     try {
       const cloudCreds = await Promise.race([
         fetchAdminCredentialsFromFirestore(),
-        new Promise<null>((resolve) => setTimeout(() => resolve(null), 1500)),
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), 3500)),
       ]);
+      lastAdminCredsSyncAt = Date.now();
       if (cloudCreds && cloudCreds.passwordHash && cloudCreds.salt) {
-        db.adminCredentials = cloudCreds;
-        saveDB('system_settings');
-        return cloudCreds;
+        const cloudTs = cloudCreds.updatedAt ? new Date(cloudCreds.updatedAt).getTime() : 0;
+        const localTs = db.adminCredentials?.updatedAt ? new Date(db.adminCredentials.updatedAt).getTime() : 0;
+        if (!db.adminCredentials || !db.adminCredentials.passwordHash || cloudTs >= localTs) {
+          db.adminCredentials = cloudCreds;
+          saveDB('system_settings');
+        }
       }
     } catch (fsErr) {
       console.warn('Firestore admin credentials check notice:', fsErr);
     }
   }
 
+  if (db.adminCredentials && db.adminCredentials.passwordHash && db.adminCredentials.salt) {
+    return db.adminCredentials;
+  }
+
   return null;
 }
 
-async function verifyMainAdminPassword(candidatePassword: string): Promise<boolean> {
-  const activeCreds = await getActiveAdminCredentials();
+async function getEffectiveAdminUsername(forceFresh = false): Promise<string> {
+  const activeCreds = await getActiveAdminCredentials(forceFresh);
+  return (activeCreds?.username || ADMIN_CREDENTIALS.username).trim();
+}
+
+async function verifyMainAdminPassword(
+  candidatePassword: string,
+  preloadedCreds?: StoredAdminCredentials | null
+): Promise<boolean> {
+  const activeCreds = preloadedCreds !== undefined ? preloadedCreds : await getActiveAdminCredentials(true);
   return verifyAdminPassword(candidatePassword, activeCreds, ADMIN_CREDENTIALS.password);
 }
 
@@ -1749,24 +1777,35 @@ app.post('/api/auth/register', async (req, res) => {
       db.users = [];
     }
 
-    const { username, password, fullName, phone, recoveryCode, role } = req.body || {};
+    const { username, email, password, fullName, phone, recoveryCode, role } = req.body || {};
     if (!username || !password) {
-      return res.status(400).json({ error: 'اسم المستخدم وكلمة المرور مطلوبان' });
+      return res.status(400).json({ error: 'البريد الإلكتروني وكلمة المرور مطلوبان' });
     }
 
-    const rawUser = String(username || '').trim();
-    let cleanPrefix = rawUser
+    const rawInput = String(email || username || '')
+      .trim()
       .toLowerCase()
-      .replace(/[\u200B-\u200D\uFEFF\u200E\u200F\u202A-\u202E\u00A0]/g, '')
-      .replace(/^@+/, '')
-      .replace(/@.*$/, '')
-      .replace(/[^\w\.\-\_]/g, '');
+      .replace(/[\u200B-\u200D\uFEFF\u200E\u200F\u202A-\u202E\u00A0]/g, '');
 
-    if (!cleanPrefix || cleanPrefix.length < 2) {
-      return res.status(400).json({ error: 'يرجى إدخال اسم المستخدم قبل نطاق @sanadtax.com بشكل صحيح (مثال: ahmad)' });
+    const hasValidEmail = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(rawInput);
+    let trimmedUsername = rawInput;
+    let userEmail = '';
+
+    if (hasValidEmail) {
+      trimmedUsername = rawInput;
+      userEmail = rawInput;
+    } else {
+      const cleanPrefix = rawInput
+        .replace(/^@+/, '')
+        .replace(/@.*$/, '')
+        .replace(/[^\w\.\-\_]/g, '');
+
+      if (!cleanPrefix || cleanPrefix.length < 2) {
+        return res.status(400).json({ error: 'يرجى إدخال بريد إلكتروني صحيح (مثال: user@gmail.com)' });
+      }
+      trimmedUsername = `${cleanPrefix}@sanadtax.com`;
     }
 
-    const trimmedUsername = `${cleanPrefix}@sanadtax.com`;
     const trimmedFullName = fullName ? String(fullName).trim() : '';
     const trimmedPhone = phone ? String(phone).trim() : '';
     const trimmedRecoveryCode = recoveryCode ? String(recoveryCode).trim() : '';
@@ -1779,11 +1818,11 @@ app.post('/api/auth/register', async (req, res) => {
       return res.status(400).json({ error: 'يرجى إدخال رقم الجوال' });
     }
 
-    if (!trimmedRecoveryCode) {
-      return res.status(400).json({ error: 'يرجى تحديد رمز استعادة كلمة المرور في حال نسيانها' });
-    }
-
-    if (trimmedUsername.toLowerCase() === ADMIN_CREDENTIALS.username.toLowerCase()) {
+    const activeAdminUsername = await getEffectiveAdminUsername();
+    if (
+      trimmedUsername.toLowerCase() === ADMIN_CREDENTIALS.username.toLowerCase() ||
+      trimmedUsername.toLowerCase() === activeAdminUsername.toLowerCase()
+    ) {
       return res.status(400).json({ error: 'اسم المستخدم هذا محجوز لإدارة النظام' });
     }
 
@@ -1843,6 +1882,7 @@ app.post('/api/auth/register', async (req, res) => {
     const newUser: StoredUser = {
       id: 'user-' + Date.now(),
       username: trimmedUsername,
+      ...(userEmail ? { email: userEmail } : {}),
       fullName: trimmedFullName,
       phone: trimmedPhone,
       recoveryCode: trimmedRecoveryCode,
@@ -1899,18 +1939,21 @@ app.post('/api/auth/login', async (req, res) => {
     const rawPassword = String(password || '').trim();
 
     // 0. Check main admin credentials directly in standard login
-    const cleanAdminCheck = rawUsername.toLowerCase().replace(/[@#]/g, '');
+    const activeAdminCreds = await getActiveAdminCredentials();
+    const activeAdminUsername = (activeAdminCreds?.username || ADMIN_CREDENTIALS.username).trim();
+    const activeAdminLower = activeAdminUsername.toLowerCase();
+    const strippedLeadingAdmin = rawUsername.toLowerCase().replace(/^[@#]+/, '');
     if (
-      cleanAdminCheck === ADMIN_CREDENTIALS.username.toLowerCase() ||
-      rawUsername.toLowerCase() === ADMIN_CREDENTIALS.username.toLowerCase()
+      rawUsername.toLowerCase() === activeAdminLower ||
+      (strippedLeadingAdmin && strippedLeadingAdmin === activeAdminLower)
     ) {
-      const isValidAdmin = await verifyMainAdminPassword(rawPassword);
+      const isValidAdmin = await verifyMainAdminPassword(rawPassword, activeAdminCreds);
       if (!isValidAdmin) {
         return res.status(401).json({ error: 'بيانات الدخول أو كلمة المرور غير صحيحة' });
       }
       const adminSafeUser = {
         id: 'admin_master',
-        username: ADMIN_CREDENTIALS.username,
+        username: activeAdminUsername,
         fullName: 'مسؤول النظام العام',
         phone: '',
         role: 'admin',
@@ -2102,6 +2145,304 @@ app.post('/api/auth/reset-password', async (req, res) => {
   }
 });
 
+// In-memory store for active email OTP password reset challenges (mirrored to Firestore)
+const passwordResetChallenges = new Map<string, StoredPasswordResetChallenge>();
+
+function normalizeEmailInput(raw: unknown): string {
+  return String(raw || '')
+    .replace(/[\u200B-\u200D\uFEFF\u200E\u200F\u202A-\u202E\u00A0]/g, '')
+    .trim()
+    .toLowerCase();
+}
+
+function normalizeOtpDigits(raw: unknown): string {
+  const arabicDigits = ['٠', '١', '٢', '٣', '٤', '٥', '٦', '٧', '٨', '٩'];
+  return String(raw || '')
+    .replace(/[٠-٩]/g, (d) => String(arabicDigits.indexOf(d)))
+    .replace(/\D/g, '')
+    .trim();
+}
+
+function hashOtpCode(email: string, salt: string, code: string): string {
+  return crypto.scryptSync(code, `sanad-otp:${email}:${salt}`, 32).toString('hex');
+}
+
+function hashResetToken(token: string): string {
+  return crypto.createHash('sha256').update(token).digest('hex');
+}
+
+async function findUserByExactEmail(cleanEmail: string): Promise<StoredUser | undefined> {
+  if (!Array.isArray(db.users)) {
+    db.users = [];
+  }
+
+  const matchesEmail = (u: any) => {
+    if (!u) return false;
+    const uEmail = normalizeEmailInput(u.email);
+    const uUsername = normalizeEmailInput(u.username);
+    return uEmail === cleanEmail || uUsername === cleanEmail;
+  };
+
+  let user = db.users.find(matchesEmail);
+
+  if (!user) {
+    try {
+      const diskPath = path.join(process.cwd(), 'data', 'db.json');
+      if (fs.existsSync(diskPath)) {
+        const diskData = JSON.parse(fs.readFileSync(diskPath, 'utf-8'));
+        if (Array.isArray(diskData?.users)) {
+          const diskUser = diskData.users.find(matchesEmail);
+          if (diskUser) {
+            user = diskUser;
+            if (!db.users.some((u: any) => u.id === diskUser.id)) {
+              db.users.push(diskUser);
+            }
+          }
+        }
+      }
+    } catch {}
+  }
+
+  if (!user && !isQuotaExceeded()) {
+    try {
+      const cloudUsers = await fetchUsersFromFirestore();
+      if (cloudUsers && Array.isArray(cloudUsers)) {
+        db.users = cloudUsers;
+        user = db.users.find(matchesEmail);
+      }
+    } catch (fErr) {
+      console.warn('Firestore lookup on email reset:', fErr);
+    }
+  }
+
+  return user;
+}
+
+// Step 1: Send 6-digit OTP verification code to registered email
+app.post('/api/auth/forgot-password/send-code', async (req, res) => {
+  try {
+    const cleanEmail = normalizeEmailInput(req.body?.email);
+    if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      return res.status(400).json({ error: 'يرجى إدخال بريد إلكتروني صحيح.' });
+    }
+
+    const user = await findUserByExactEmail(cleanEmail);
+    if (!user) {
+      return res.status(404).json({
+        error: 'لم يتم العثور على حساب مسجل بهذا البريد الإلكتروني. تأكد من كتابة البريد المسجل به.',
+      });
+    }
+
+    // Check cooldown (60 seconds between sends)
+    const existing =
+      passwordResetChallenges.get(cleanEmail) ||
+      (await fetchPasswordResetFromFirestore(cleanEmail).catch(() => null));
+
+    const now = Date.now();
+    if (existing && existing.sentAt && now - existing.sentAt < 60_000) {
+      const waitSec = Math.ceil((60_000 - (now - existing.sentAt)) / 1000);
+      return res.status(429).json({
+        error: `يرجى الانتظار ${waitSec} ثانية قبل طلب إعادة إرسال الرمز.`,
+        retryAfterSeconds: waitSec,
+      });
+    }
+
+    const otpCode = String(crypto.randomInt(100000, 1000000));
+    const salt = crypto.randomBytes(16).toString('hex');
+    const otpHash = hashOtpCode(cleanEmail, salt, otpCode);
+
+    const systemName = db.settings?.systemName || 'سَنَد Tax - مساعد الجمارك والضرائب';
+    const emailResult = await sendPasswordResetOtpEmail({
+      to: cleanEmail,
+      fullName: user.fullName || user.username,
+      code: otpCode,
+      systemName,
+    });
+
+    if (!emailResult.sent) {
+      if (emailResult.notConfigured) {
+        return res.status(503).json({
+          error:
+            'خدمة إرسال البريد الإلكتروني غير مُعدّة حالياً على الخادم. يرجى من مسؤول النظام إضافة RESEND_API_KEY أو بيانات SMTP في إعدادات البيئة.',
+        });
+      }
+      return res.status(502).json({
+        error: emailResult.error || 'تعذر إرسال رمز التحقق إلى البريد الإلكتروني، يرجى المحاولة لاحقاً.',
+      });
+    }
+
+    const challenge: StoredPasswordResetChallenge = {
+      id: encodeURIComponent(cleanEmail),
+      email: cleanEmail,
+      userId: user.id,
+      salt,
+      otpHash,
+      expiresAt: now + 10 * 60 * 1000,
+      sentAt: now,
+      attempts: 0,
+      verified: false,
+      resetTokenHash: '',
+      resetTokenExpiresAt: 0,
+    };
+
+    passwordResetChallenges.set(cleanEmail, challenge);
+    await savePasswordResetToFirestore(challenge).catch(() => false);
+
+    return res.json({
+      ok: true,
+      email: cleanEmail,
+      expiresInMinutes: 10,
+      message: 'تم إرسال رمز التحقق المكون من 6 أرقام إلى بريدك الإلكتروني.',
+    });
+  } catch (err: any) {
+    console.error('Send password reset code error:', err);
+    return res.status(500).json({ error: 'حدث خطأ أثناء إرسال رمز التحقق.' });
+  }
+});
+
+// Step 2: Verify the 6-digit code sent to email and issue a short-lived single-use resetToken
+app.post('/api/auth/forgot-password/verify-code', async (req, res) => {
+  try {
+    const cleanEmail = normalizeEmailInput(req.body?.email);
+    const cleanCode = normalizeOtpDigits(req.body?.code);
+
+    if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      return res.status(400).json({ error: 'يرجى إدخال بريد إلكتروني صحيح.' });
+    }
+
+    if (!cleanCode || cleanCode.length !== 6) {
+      return res.status(400).json({ error: 'يرجى إدخال رمز التحقق المكون من 6 أرقام.' });
+    }
+
+    const challenge =
+      passwordResetChallenges.get(cleanEmail) ||
+      (await fetchPasswordResetFromFirestore(cleanEmail).catch(() => null));
+
+    if (!challenge || !challenge.otpHash) {
+      return res.status(400).json({
+        error: 'لا يوجد طلب تحقق نشط لهذا البريد الإلكتروني. يرجى طلب رمز جديد.',
+      });
+    }
+
+    const now = Date.now();
+    if (now > challenge.expiresAt) {
+      passwordResetChallenges.delete(cleanEmail);
+      await deletePasswordResetFromFirestore(cleanEmail).catch(() => false);
+      return res.status(400).json({
+        error: 'انتهت صلاحية رمز التحقق (10 دقائق). يرجى طلب رمز جديد.',
+      });
+    }
+
+    if ((challenge.attempts || 0) >= 5) {
+      passwordResetChallenges.delete(cleanEmail);
+      await deletePasswordResetFromFirestore(cleanEmail).catch(() => false);
+      return res.status(429).json({
+        error: 'تم تجاوز الحد الأقصى لمحاولات التحقق. يرجى طلب رمز جديد.',
+      });
+    }
+
+    const expectedBuf = Buffer.from(challenge.otpHash, 'hex');
+    const actualBuf = Buffer.from(hashOtpCode(cleanEmail, challenge.salt, cleanCode), 'hex');
+    const isMatch = expectedBuf.length === actualBuf.length && crypto.timingSafeEqual(expectedBuf, actualBuf);
+
+    if (!isMatch) {
+      challenge.attempts = (challenge.attempts || 0) + 1;
+      const remaining = Math.max(0, 5 - challenge.attempts);
+      passwordResetChallenges.set(cleanEmail, challenge);
+      await savePasswordResetToFirestore(challenge).catch(() => false);
+      return res.status(400).json({
+        error:
+          remaining > 0
+            ? `رمز التحقق غير صحيح. المتبقي لك ${remaining} محاولات.`
+            : 'رمز التحقق غير صحيح. يرجى طلب رمز جديد.',
+      });
+    }
+
+    const resetToken = crypto.randomBytes(32).toString('hex');
+    challenge.verified = true;
+    challenge.otpHash = '';
+    challenge.resetTokenHash = hashResetToken(resetToken);
+    challenge.resetTokenExpiresAt = now + 10 * 60 * 1000;
+
+    passwordResetChallenges.set(cleanEmail, challenge);
+    await savePasswordResetToFirestore(challenge).catch(() => false);
+
+    return res.json({
+      ok: true,
+      resetToken,
+      message: 'تم تأكيد الرمز بنجاح! يمكنك الآن تعيين كلمة المرور الجديدة.',
+    });
+  } catch (err: any) {
+    console.error('Verify password reset code error:', err);
+    return res.status(500).json({ error: 'حدث خطأ أثناء التحقق من الرمز.' });
+  }
+});
+
+// Step 3: Set the new password using the verified single-use resetToken
+app.post('/api/auth/forgot-password/complete-reset', async (req, res) => {
+  try {
+    const cleanEmail = normalizeEmailInput(req.body?.email);
+    const resetToken = String(req.body?.resetToken || '').trim();
+    const newPassword = String(req.body?.newPassword || '').trim();
+
+    if (!cleanEmail || !resetToken) {
+      return res.status(400).json({ error: 'جلسة التحقق غير صالحة، يرجى إعادة خطوات الاستعادة.' });
+    }
+
+    if (!newPassword || newPassword.length < 4) {
+      return res.status(400).json({ error: 'يجب ألا تقل كلمة المرور الجديدة عن 4 خانات.' });
+    }
+
+    const challenge =
+      passwordResetChallenges.get(cleanEmail) ||
+      (await fetchPasswordResetFromFirestore(cleanEmail).catch(() => null));
+
+    if (!challenge || !challenge.verified || !challenge.resetTokenHash) {
+      return res.status(400).json({ error: 'يرجى التحقق من رمز البريد الإلكتروني أولاً.' });
+    }
+
+    if (Date.now() > challenge.resetTokenExpiresAt) {
+      passwordResetChallenges.delete(cleanEmail);
+      await deletePasswordResetFromFirestore(cleanEmail).catch(() => false);
+      return res.status(400).json({ error: 'انتهت مهلة تعيين كلمة المرور. يرجى إعادة المحاولة.' });
+    }
+
+    const expectedTokenBuf = Buffer.from(challenge.resetTokenHash, 'hex');
+    const actualTokenBuf = Buffer.from(hashResetToken(resetToken), 'hex');
+    const isTokenValid =
+      expectedTokenBuf.length === actualTokenBuf.length &&
+      crypto.timingSafeEqual(expectedTokenBuf, actualTokenBuf);
+
+    if (!isTokenValid) {
+      return res.status(403).json({ error: 'رمز التفويض غير صالح.' });
+    }
+
+    const user = await findUserByExactEmail(cleanEmail);
+    if (!user) {
+      return res.status(404).json({ error: 'لم يتم العثور على الحساب.' });
+    }
+
+    user.password = newPassword;
+    saveDB();
+    try {
+      await updateUserInFirestore(user.id, { password: user.password });
+    } catch (saveErr) {
+      console.warn('Failed to update password in Firestore cloud:', saveErr);
+    }
+
+    passwordResetChallenges.delete(cleanEmail);
+    await deletePasswordResetFromFirestore(cleanEmail).catch(() => false);
+
+    return res.json({
+      ok: true,
+      message: 'تم تغيير كلمة المرور بنجاح! يمكنك الآن تسجيل الدخول بكلمة المرور الجديدة.',
+    });
+  } catch (err: any) {
+    console.error('Complete password reset error:', err);
+    return res.status(500).json({ error: 'حدث خطأ أثناء حفظ كلمة المرور الجديدة.' });
+  }
+});
+
 // Admin & Supervisor Login
 app.post('/api/admin/login', async (req, res) => {
   try {
@@ -2114,15 +2455,17 @@ app.post('/api/admin/login', async (req, res) => {
     const rawPass = String(password).trim();
 
     // Check main admin
-    if (cleanUser === ADMIN_CREDENTIALS.username.toLowerCase()) {
-      const isValidAdmin = await verifyMainAdminPassword(rawPass);
+    const activeAdminCreds = await getActiveAdminCredentials(true);
+    const activeAdminUsername = (activeAdminCreds?.username || ADMIN_CREDENTIALS.username).trim();
+    if (cleanUser === activeAdminUsername.toLowerCase()) {
+      const isValidAdmin = await verifyMainAdminPassword(rawPass, activeAdminCreds);
       if (!isValidAdmin) {
         return res.status(401).json({ error: 'بيانات اعتماد المسؤول أو المشرف غير صحيحة' });
       }
       return res.json({
         message: 'تم تسجيل دخول المسؤول بنجاح',
         admin: {
-          username: ADMIN_CREDENTIALS.username,
+          username: activeAdminUsername,
           role: 'admin',
         },
       });
@@ -2154,7 +2497,7 @@ app.post('/api/admin/login', async (req, res) => {
   }
 });
 
-// Change Main Admin Password (from Admin Settings)
+// Change Main Admin Username and/or Password (from Admin Settings)
 app.post('/api/admin/change-password', async (req, res) => {
   try {
     const roleHeader = String(req.headers['x-admin-role'] || '').trim().toLowerCase();
@@ -2162,7 +2505,7 @@ app.post('/api/admin/change-password', async (req, res) => {
       return res.status(403).json({ error: 'هذه الصلاحية مخصصة لمسؤول النظام العام فقط' });
     }
 
-    const { currentPassword, newPassword, confirmPassword } = req.body || {};
+    const { currentPassword, newUsername, newPassword, confirmPassword } = req.body || {};
     const curPass = String(currentPassword ?? '').trim();
     const nextPass = String(newPassword ?? '').trim();
     const confPass = confirmPassword !== undefined ? String(confirmPassword).trim() : nextPass;
@@ -2170,21 +2513,69 @@ app.post('/api/admin/change-password', async (req, res) => {
     if (!curPass) {
       return res.status(400).json({ error: 'يرجى إدخال كلمة المرور الحالية' });
     }
-    if (!nextPass || nextPass.length < 6) {
-      return res.status(400).json({ error: 'يجب ألا تقل كلمة المرور الجديدة عن 6 أحرف أو أرقام' });
+
+    const activeCreds = await getActiveAdminCredentials(true);
+    const currentUsername = (activeCreds?.username || ADMIN_CREDENTIALS.username).trim();
+    const requestedUsername = newUsername !== undefined ? String(newUsername).trim() : currentUsername;
+    const targetUsername = requestedUsername || currentUsername;
+
+    if (targetUsername.length < 3 || targetUsername.length > 50) {
+      return res.status(400).json({ error: 'يجب أن يتراوح طول اسم مستخدم المسؤول بين 3 و 50 حرفاً.' });
     }
-    if (nextPass !== confPass) {
-      return res.status(400).json({ error: 'كلمة المرور الجديدة وتأكيدها غير متطابقين' });
+    if (/\s/.test(targetUsername)) {
+      return res.status(400).json({ error: 'اسم مستخدم المسؤول يجب ألا يحتوي على مسافات.' });
     }
 
-    const isCurrentValid = await verifyMainAdminPassword(curPass);
+    const supervisorConflict = (db.users || []).find(
+      (u) => u && u.role === 'supervisor' && String(u.username || '').trim().toLowerCase() === targetUsername.toLowerCase()
+    );
+    if (supervisorConflict) {
+      return res.status(400).json({ error: 'اسم المستخدم هذا مستخدم بالفعل لحساب مشرف آخر.' });
+    }
+
+    const usernameChanged = targetUsername !== currentUsername;
+    const passwordProvided = nextPass.length > 0 || String(confirmPassword ?? '').trim().length > 0;
+
+    if (!usernameChanged && !passwordProvided) {
+      return res.status(400).json({ error: 'يرجى تعديل اسم المستخدم أو إدخال كلمة مرور جديدة للتحديث.' });
+    }
+
+    if (passwordProvided) {
+      if (nextPass.length < 6) {
+        return res.status(400).json({ error: 'يجب ألا تقل كلمة المرور الجديدة عن 6 أحرف أو أرقام' });
+      }
+      if (nextPass !== confPass) {
+        return res.status(400).json({ error: 'كلمة المرور الجديدة وتأكيدها غير متطابقين' });
+      }
+    }
+
+    const isCurrentValid = await verifyMainAdminPassword(curPass, activeCreds);
     if (!isCurrentValid) {
       return res.status(401).json({ error: 'كلمة المرور الحالية غير صحيحة' });
     }
 
-    const { passwordHash, salt, iterations } = await hashAdminPassword(nextPass);
+    let passwordHash: string;
+    let salt: string;
+    let iterations: number;
+
+    if (passwordProvided) {
+      const hashed = await hashAdminPassword(nextPass);
+      passwordHash = hashed.passwordHash;
+      salt = hashed.salt;
+      iterations = hashed.iterations;
+    } else if (activeCreds?.passwordHash && activeCreds?.salt) {
+      passwordHash = activeCreds.passwordHash;
+      salt = activeCreds.salt;
+      iterations = activeCreds.iterations || 100000;
+    } else {
+      const hashed = await hashAdminPassword(curPass);
+      passwordHash = hashed.passwordHash;
+      salt = hashed.salt;
+      iterations = hashed.iterations;
+    }
+
     const updatedCreds: StoredAdminCredentials = {
-      username: ADMIN_CREDENTIALS.username,
+      username: targetUsername,
       passwordHash,
       salt,
       iterations,
@@ -2192,6 +2583,7 @@ app.post('/api/admin/change-password', async (req, res) => {
     };
 
     db.adminCredentials = updatedCreds;
+    lastAdminCredsSyncAt = Date.now();
     saveDB('system_settings');
 
     try {
@@ -2203,13 +2595,24 @@ app.post('/api/admin/change-password', async (req, res) => {
       console.warn('Firestore admin credentials sync notice:', fsErr);
     }
 
+    const message =
+      usernameChanged && passwordProvided
+        ? `تم تحديث اسم مستخدم المسؤول (${targetUsername}) وكلمة المرور وحفظهما سحابياً بنجاح.`
+        : usernameChanged
+          ? `تم تحديث اسم مستخدم المسؤول إلى (${targetUsername}) وحفظه سحابياً بنجاح.`
+          : 'تم تغيير كلمة مرور مسؤول النظام وحفظها سحابياً بنجاح.';
+
     return res.json({
       success: true,
-      message: 'تم تغيير كلمة مرور مسؤول النظام وحفظها سحابياً بنجاح.',
+      admin: {
+        username: targetUsername,
+        role: 'admin',
+      },
+      message,
     });
   } catch (err: any) {
-    console.error('Change admin password error:', err);
-    return res.status(500).json({ error: 'حدث خطأ في الخادم أثناء تحديث كلمة المرور' });
+    console.error('Change admin credentials error:', err);
+    return res.status(500).json({ error: 'حدث خطأ في الخادم أثناء تحديث بيانات المسؤول' });
   }
 });
 
