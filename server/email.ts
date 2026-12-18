@@ -111,9 +111,13 @@ export async function sendPasswordResetOtpEmail(params: {
 
   // 2. Try Nodemailer SMTP / Gmail
   const smtpUser = getEnvVar('SMTP_USER', 'GMAIL_USER', 'EMAIL_USER');
-  const smtpPass = getEnvVar('SMTP_PASS', 'GMAIL_APP_PASSWORD', 'EMAIL_PASS');
+  const rawSmtpPass = getEnvVar('SMTP_PASS', 'GMAIL_APP_PASSWORD', 'EMAIL_PASS');
   const smtpHost = getEnvVar('SMTP_HOST');
   const smtpPort = Number(getEnvVar('SMTP_PORT') || 587);
+  const smtpPass =
+    rawSmtpPass && (!smtpHost || smtpHost.toLowerCase().includes('gmail'))
+      ? rawSmtpPass.replace(/\s+/g, '')
+      : rawSmtpPass;
 
   if (smtpUser && smtpPass) {
     try {
