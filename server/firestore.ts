@@ -341,6 +341,7 @@ export interface StoredSettings {
   logoAccentColor?: string;
 
   // Founder & Site Overview
+  founderLabel?: string;
   founderName?: string;
   founderTitle?: string;
   founderBio?: string;

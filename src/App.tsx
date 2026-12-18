@@ -157,7 +157,10 @@ export default function App() {
       b.logoUrl ||
       b.chatbotLogoUrl ||
       (b.systemName && b.systemName !== 'مساعد الجمارك والضرائب' && b.systemName !== 'مساعد الجمارك والضرائب الفلسطيني') ||
-      (b.founderName && b.founderName !== 'المستشار القانوني أ. محمد ناصر خليل')
+      (b.founderLabel && b.founderLabel !== 'مؤسس ومطوّر المنظومة') ||
+      (b.founderName && b.founderName !== 'المستشار القانوني أ. محمد ناصر خليل') ||
+      (b.founderTitle && b.founderTitle !== 'مستشار السياسات الجمركية والتشريعات الضريبية') ||
+      Boolean(b.founderBio && String(b.founderBio).trim().length > 0 && !String(b.founderBio).includes('خبير ومستشار قانوني وتشريعي متخصص في النظم الجمركية والضريبية الفلسطينية وقوانين تشجيع الاستثمار'))
     );
   };
 

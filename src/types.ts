@@ -211,6 +211,7 @@ export interface Conversation {
 }
 
 export interface FounderInfo {
+  label?: string;
   name: string;
   title: string;
   bio: string;
@@ -315,6 +316,7 @@ export interface SystemBranding {
   logoUrl?: string;
   logoAccentColor?: string;
   founder?: FounderInfo;
+  founderLabel?: string;
   founderName?: string;
   founderTitle?: string;
   founderBio?: string;

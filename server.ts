@@ -562,6 +562,7 @@ interface DBSettings {
   chatbotLogoPadding?: string;
 
   // Founder Info & Site Overview
+  founderLabel?: string;
   founderName?: string;
   founderTitle?: string;
   founderBio?: string;
@@ -638,6 +639,7 @@ interface DBSettings {
 }
 
 const DEFAULT_FOUNDER = {
+  founderLabel: 'مؤسس ومطوّر المنظومة',
   founderName: 'المستشار القانوني أ. محمد ناصر خليل',
   founderTitle: 'مستشار السياسات الجمركية والتشريعات الضريبية',
   founderBio: 'خبير ومستشار قانوني وتشريعي متخصص في النظم الجمركية والضريبية الفلسطينية وقوانين تشجيع الاستثمار. أسهم في صياغة ومراجعة العديد من مشاريع القرارات بقوانين واللوائح التنفيذية ومذكرات الاستئناف لدى المحاكم الجمركية والضريبية. بادر بتأسيس وتطوير هذه المنصة الرقمية الذكية لتكون مرجعاً موثقاً وحصناً قانونياً يُمكّن التجار والمكلفين والمستوردين والمواطنين من الإلمام بحقوقهم والتزاماتهم وحوافزهم التشريعية بوضوح وشفافية ودقة متناهية.',
@@ -781,6 +783,7 @@ function initDB(): DBData {
         if (!data.settings.logoPreset) data.settings.logoPreset = DEFAULT_BRANDING.logoPreset;
         if (!data.settings.logoAccentColor) data.settings.logoAccentColor = DEFAULT_BRANDING.logoAccentColor;
 
+        if (!data.settings.founderLabel) data.settings.founderLabel = DEFAULT_FOUNDER.founderLabel;
         if (!data.settings.founderName) data.settings.founderName = DEFAULT_FOUNDER.founderName;
         if (!data.settings.founderTitle) data.settings.founderTitle = DEFAULT_FOUNDER.founderTitle;
         if (!data.settings.founderBio) data.settings.founderBio = DEFAULT_FOUNDER.founderBio;
@@ -998,6 +1001,7 @@ function buildBrandingPayload(settings: DBSettings | undefined = db.settings) {
     chatbotLogoBgStyle: s.chatbotLogoBgStyle || DEFAULT_BRANDING.chatbotLogoBgStyle,
     chatbotLogoPadding: s.chatbotLogoPadding || DEFAULT_BRANDING.chatbotLogoPadding,
 
+    founderLabel: s.founderLabel || DEFAULT_FOUNDER.founderLabel,
     founderName: s.founderName || DEFAULT_FOUNDER.founderName,
     founderTitle: s.founderTitle || DEFAULT_FOUNDER.founderTitle,
     founderBio: s.founderBio || DEFAULT_FOUNDER.founderBio,
@@ -1130,7 +1134,10 @@ function hasCustomBrandingFields(s: Partial<DBSettings> | null | undefined): boo
     (s.logoType === 'url' && s.logoUrl) ||
     (s.chatbotLogoType === 'upload' && s.chatbotLogoUrl) ||
     (s.chatbotLogoType === 'url' && s.chatbotLogoUrl) ||
-    (s.founderName && s.founderName !== DEFAULT_FOUNDER.founderName)
+    (s.founderLabel && s.founderLabel !== DEFAULT_FOUNDER.founderLabel) ||
+    (s.founderName && s.founderName !== DEFAULT_FOUNDER.founderName) ||
+    (s.founderTitle && s.founderTitle !== DEFAULT_FOUNDER.founderTitle) ||
+    (s.founderBio && s.founderBio !== DEFAULT_FOUNDER.founderBio)
   );
 }
 
@@ -2835,6 +2842,7 @@ app.post('/api/admin/settings/branding', async (req, res, next) => {
       chatbotName,
       chatbotBadge,
       showChatbotLogoInHero,
+      founderLabel,
       founderName,
       founderTitle,
       founderBio,
@@ -2922,6 +2930,7 @@ app.post('/api/admin/settings/branding', async (req, res, next) => {
       db.settings.logoAccentColor = String(logoAccentColor).trim();
     }
 
+    if (founderLabel !== undefined) db.settings.founderLabel = String(founderLabel).trim();
     if (founderName !== undefined) db.settings.founderName = String(founderName).trim();
     if (founderTitle !== undefined) db.settings.founderTitle = String(founderTitle).trim();
     if (founderBio !== undefined) db.settings.founderBio = String(founderBio).trim();

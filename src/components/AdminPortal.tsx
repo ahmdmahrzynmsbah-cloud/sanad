@@ -313,9 +313,10 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ currentAdmin, onAdminU
   }, [currentAdmin?.username]);
 
   // Founder Info & Site Overview state
+  const [founderLabelInput, setFounderLabelInput] = useState('مؤسس ومطوّر المنظومة');
   const [founderNameInput, setFounderNameInput] = useState('أ. صلاح الدين عابد');
   const [founderTitleInput, setFounderTitleInput] = useState(
-    'مؤسس المنظومة • خبير استشاري في التشريعات الجمركية والضريبية الفلسطينية'
+    'مستشار السياسات الجمركية والتشريعات الضريبية'
   );
   const [founderBioInput, setFounderBioInput] = useState(
     'مستشار وخبير قانوني متخصص في السياسات المالية، القوانين الجمركية، وضريبة الدخل والمكوس في فلسطين. عمل على جمع وأرشفة وتيسير التشريعات والقرارات بقانون الصادرة رسمياً لتكون مرجعاً ذكياً رقمياً يخدم المواطنين والتجار والمحاسبين ورجال الأعمال.'
@@ -1108,6 +1109,9 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ currentAdmin, onAdminU
     if ((b.logoType === 'upload' || b.logoType === 'url') && b.logoUrl) {
       setUploadedLogoPreview(b.logoUrl);
     }
+    if (b.founderLabel !== undefined || b.founder?.label !== undefined) {
+      setFounderLabelInput(b.founderLabel ?? b.founder?.label ?? 'مؤسس ومطوّر المنظومة');
+    }
     if (b.founderName || b.founder?.name) setFounderNameInput(b.founderName || b.founder?.name || '');
     if (b.founderTitle || b.founder?.title) setFounderTitleInput(b.founderTitle || b.founder?.title || '');
     if (b.founderBio || b.founder?.bio) setFounderBioInput(b.founderBio || b.founder?.bio || '');
@@ -1462,6 +1466,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ currentAdmin, onAdminU
       chatbotLogoWidth: chatbotLogoWidthInput || 'md',
       chatbotLogoBgStyle: chatbotLogoBgStyleInput || 'emerald-glass',
       chatbotLogoPadding: chatbotLogoPaddingInput || 'p-1',
+      founderLabel: String(founderLabelInput || '').trim(),
       founderName: String(founderNameInput || '').trim(),
       founderTitle: String(founderTitleInput || '').trim(),
       founderBio: String(founderBioInput || '').trim(),
@@ -1597,6 +1602,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ currentAdmin, onAdminU
           chatbotLogoWidth: 'wide',
           chatbotLogoBgStyle: 'light-card',
           chatbotLogoPadding: 'normal',
+          founderLabel: 'مؤسس ومطوّر المنظومة',
           founderName: 'المستشار القانوني أ. محمد ناصر خليل',
           founderTitle: 'مستشار السياسات الجمركية والتشريعات الضريبية',
           founderBio: 'خبير ومستشار قانوني وتشريعي متخصص في النظم الجمركية والضريبية الفلسطينية',
@@ -6305,15 +6311,46 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ currentAdmin, onAdminU
                   </div>
                 </div>
 
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div>
+                    <label className="block text-xs font-bold text-gray-800 mb-1.5">
+                      شارة المؤسس (النص أعلى الاسم):
+                    </label>
+                    <input
+                      id="input-founder-label"
+                      type="text"
+                      value={founderLabelInput}
+                      onChange={(e) => setFounderLabelInput(e.target.value)}
+                      placeholder="مثال: مؤسس ومطوّر المنظومة"
+                      className="w-full px-3.5 py-2.5 bg-gray-50 border border-gray-200 rounded-xl text-xs text-gray-900 focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#12281e]/20 focus:border-[#12281e] transition-all"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-bold text-gray-800 mb-1.5">
+                      اسم المؤسس:
+                    </label>
+                    <input
+                      id="input-founder-name"
+                      type="text"
+                      value={founderNameInput}
+                      onChange={(e) => setFounderNameInput(e.target.value)}
+                      placeholder="مثال: أ. صلاح الدين عابد"
+                      className="w-full px-3.5 py-2.5 bg-gray-50 border border-gray-200 rounded-xl text-xs text-gray-900 focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#12281e]/20 focus:border-[#12281e] transition-all"
+                    />
+                  </div>
+                </div>
+
                 <div>
                   <label className="block text-xs font-bold text-gray-800 mb-1.5">
-                    اسم المؤسس:
+                    الصفة / المسمى الوظيفي للمؤسس (النص أسفل الاسم):
                   </label>
                   <input
+                    id="input-founder-title"
                     type="text"
-                    value={founderNameInput}
-                    onChange={(e) => setFounderNameInput(e.target.value)}
-                    placeholder="مثال: أ. صلاح الدين عابد"
+                    value={founderTitleInput}
+                    onChange={(e) => setFounderTitleInput(e.target.value)}
+                    placeholder="مثال: مستشار السياسات الجمركية والتشريعات الضريبية"
                     className="w-full px-3.5 py-2.5 bg-gray-50 border border-gray-200 rounded-xl text-xs text-gray-900 focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#12281e]/20 focus:border-[#12281e] transition-all"
                   />
                 </div>

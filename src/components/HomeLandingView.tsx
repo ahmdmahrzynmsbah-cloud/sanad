@@ -233,6 +233,7 @@ export const HomeLandingView: React.FC<HomeLandingViewProps> = ({
     loadSupervisors();
   });
   // Founder details with robust fallbacks
+  const founderLabel = branding?.founderLabel || 'مؤسس ومطوّر المنظومة';
   const founderName = branding?.founderName || 'المستشار القانوني أ. محمد ناصر خليل';
   const founderTitle = branding?.founderTitle || 'مستشار السياسات الجمركية والتشريعات الضريبية';
   const founderBio =
@@ -374,7 +375,7 @@ export const HomeLandingView: React.FC<HomeLandingViewProps> = ({
             <div className="w-full">
               <div className="inline-flex items-center gap-1.5 text-xs sm:text-sm font-bold text-emerald-400 mb-1">
                 <Sparkles className="w-4 h-4 text-emerald-400" />
-                <span>مؤسس ومطوّر المنظومة</span>
+                <span>{founderLabel}</span>
               </div>
               <h1 className="text-2xl sm:text-3xl lg:text-4xl font-black text-white tracking-tight leading-tight">
                 {founderName}
